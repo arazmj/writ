@@ -254,10 +254,17 @@ fn render_file(report: &Report, file: usize, name_width: usize, engine_width: us
 
 /// The contents of a file at a git revision, if it exists there.
 fn git_show(rev: &str, file: &str) -> Result<Option<String>, String> {
-    let path = Path::new(file);
-    let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let name = path.file_name().ok_or_else(|| format!("error: {} is not a file\n", file))?.to_string_lossy();
-    let output = Command::new("git").current_dir(dir).args(["show", &format!("{}:./{}", rev, name)]).output().map_err(|e| format!("error: cannot run git: {}\n", e))?;
+    // Git is asked from the directory of the file. That directory may be gone
+    // from the working tree, as the file may be: then from the nearest one
+    // above it that is still there, with the rest of the path.
+    let mut dir = Path::new(file).to_path_buf();
+    let mut rest: Vec<String> = Vec::new();
+    while rest.is_empty() || !(dir.as_os_str().is_empty() || dir.is_dir()) {
+        rest.insert(0, dir.file_name().ok_or_else(|| format!("error: {} is not a file\n", file))?.to_string_lossy().to_string());
+        dir.pop();
+    }
+    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir.as_path() };
+    let output = Command::new("git").current_dir(dir).args(["show", &format!("{}:./{}", rev, rest.join("/"))]).output().map_err(|e| format!("error: cannot run git: {}\n", e))?;
     Ok(output.status.success().then(|| String::from_utf8_lossy(&output.stdout).to_string()))
 }
 

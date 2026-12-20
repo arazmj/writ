@@ -497,4 +497,6 @@ Each file of a program has a lock file of its own, next to it, with the
 bodies of the functions that file declares. A build of the program reads and
 writes all of them. The lock of a file does not depend on which program it
 was built in: a file that three programs import from has one lock, and each
-of the three builds agrees with it.
+of the three builds agrees with it. An entry counts only in the lock of the
+file that declares its function. When a function moves to another file, its
+body is derived again there, or its entry can be moved along with it.

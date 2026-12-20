@@ -195,9 +195,11 @@ The one place where it could is laws. A law is part of the spec of the
 functions it mentions, and steers their derivation, only when it stands in
 their own file. A law elsewhere is verified as a property of the program,
 and fails the build if it does not hold, but it cannot change what an
-imported function is. CI holds the examples to this: the lock of
-`clock.writ` has to come out the same, byte for byte, when `trip.writ` is
-built and when `clock.writ` is.
+imported function is. For the same reason a lock file speaks only for the
+functions its own file declares: an entry for any other function, left over
+from before that function moved, is ignored and dropped. CI holds the
+examples to this: the lock of `clock.writ` has to come out the same, byte
+for byte, when `trip.writ` is built and when `clock.writ` is.
 
 ## 4. How a build works
 
@@ -254,13 +256,20 @@ in a way that does not break it, costs no request. Search-derived bodies are
 derived again in that case, because that is free and keeps them reproducible.
 
 **Order.** Derived functions are processed so that the functions a body may
-call already have bodies. Laws are treated as checks on every function they
-mention: a candidate for `f` must satisfy each law about `f` whose other
-functions already have bodies. Derivation goes in rounds. When the checks
-that can be run leave the body of `f` open while a law about `f` is still
-waiting for another function, `f` is put off to the next round, together with
-whatever depends on it. Which of two functions tied by a law is declared
-first therefore does not matter.
+call already have bodies. Laws are checks on every function they mention: a
+candidate for `f` must satisfy each law about `f`. A law can be run only once
+every function it reaches has a body, so derivation goes in rounds. While a
+law about `f` is still waiting for another function, `f` is put off to the
+next round, together with whatever depends on it, even if its other checks
+have settled on a body: the law may be the check that turns that body down.
+
+A law that ties two functions to each other would keep both waiting. When a
+round gets nowhere, the functions that their other checks settle go ahead
+without the law, and the others are then held to it. If that gets nowhere
+either, the functions go ahead in order on the checks there are. The order
+is that of declaration within a file. Between files it is fixed by what the
+files declare, not by which of them the build started from, so a program
+derives the same bodies from any of its files.
 
 **Failure.** A failed build still writes the lock: the entries that passed
 their checks in this build, and the pins it had for the rest. Progress, and

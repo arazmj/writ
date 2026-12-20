@@ -8,6 +8,7 @@
 use crate::ast::{Decl, Module};
 use crate::diag::{Diag, Span};
 use crate::parser::parse_file;
+use std::path::{Component, Path};
 
 /// Reads a file by its path, or says why it cannot be read.
 pub type Read<'a> = &'a dyn Fn(&str) -> Result<String, String>;
@@ -53,22 +54,32 @@ impl Sources {
 
 /// The file that `path` names when the file `from` imports from it: relative
 /// to the directory of `from`, with `.` and `..` worked out, so that a file
-/// reached in two ways is one file.
+/// reached in two ways is one file. Its parts are joined with `/` on every
+/// platform.
 fn resolve(from: &str, path: &str) -> String {
-    let dir = from.rsplit_once(['/', '\\']).map_or("", |(dir, _)| dir);
-    let absolute = from.starts_with(['/', '\\']);
-    let mut parts: Vec<&str> = Vec::new();
-    for part in dir.split(['/', '\\']).chain(path.split('/')) {
-        match part {
-            "" | "." => {}
-            ".." if parts.last().is_some_and(|last| *last != "..") => {
+    let dir = Path::new(from).parent().unwrap_or(Path::new(""));
+    let mut parts: Vec<Component> = Vec::new();
+    for part in dir.components().chain(Path::new(path).components()) {
+        match (part, parts.last()) {
+            (Component::CurDir, _) => {}
+            (Component::ParentDir, Some(Component::Normal(_))) => {
                 parts.pop();
             }
-            ".." if absolute => {}
+            // Nothing is above the root of a file system.
+            (Component::ParentDir, Some(Component::RootDir | Component::Prefix(_))) => {}
             _ => parts.push(part),
         }
     }
-    format!("{}{}", if absolute { "/" } else { "" }, parts.join("/"))
+    let mut out = String::new();
+    let mut after_name = false;
+    for part in parts {
+        match part {
+            Component::RootDir => out.push('/'),
+            _ => out.push_str(&format!("{}{}", if after_name { "/" } else { "" }, part.as_os_str().to_string_lossy())),
+        }
+        after_name = matches!(part, Component::Normal(_) | Component::ParentDir);
+    }
+    out
 }
 
 /// Reads the program whose root file is `root` into one module: the
@@ -79,7 +90,7 @@ pub fn load(root: &str, read: Read) -> Result<(Module, Sources), String> {
     let mut sources = Sources { files: Vec::new() };
     sources.add(root.to_string(), text, read);
     // What each file is called once its path is worked out; the root keeps the name it was given.
-    let mut names = vec![resolve(root, root.rsplit(['/', '\\']).next().unwrap_or(root))];
+    let mut names = vec![resolve(root, &Path::new(root).file_name().map(|name| name.to_string_lossy().to_string()).unwrap_or_default())];
     let mut module = Module::default();
     for index in 0.. {
         let Some(file) = sources.files.get(index) else { break };
@@ -123,7 +134,15 @@ mod tests {
         assert_eq!(resolve("../a/app.writ", "../../x.writ"), "../../x.writ");
         assert_eq!(resolve("/tmp/x/app.writ", "../shop.writ"), "/tmp/shop.writ");
         assert_eq!(resolve("/app.writ", "../shop.writ"), "/shop.writ");
-        assert_eq!(resolve("C:\\work\\app.writ", "lib/shop.writ"), "C:/work/lib/shop.writ");
+        assert_eq!(resolve("a//b/./app.writ", "shop.writ"), "a/b/shop.writ");
+        // On Windows a path has a root of its own kind, which stays as it is.
+        #[cfg(windows)]
+        {
+            assert_eq!(resolve("examples\\app.writ", "lib/shop.writ"), "examples/lib/shop.writ");
+            assert_eq!(resolve("C:\\work\\app.writ", "lib/shop.writ"), "C:/work/lib/shop.writ");
+            assert_eq!(resolve("C:\\work\\app.writ", "../../shop.writ"), "C:/shop.writ");
+            assert_eq!(resolve("\\\\server\\share\\work\\app.writ", "../shop.writ"), "\\\\server\\share/shop.writ");
+        }
     }
 
     #[test]

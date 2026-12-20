@@ -192,6 +192,18 @@ fn a_program_of_several_files_keeps_a_lock_for_each() {
     let build = writ_in(&dir.0, &["build", "app.writ"], &[]);
     assert!(build.ok && build.stdout.contains("  derived  quarter  search/2  half(half(x))\n") && build.stdout.ends_with("wrote app.writ.lock\n"), "{}{}", build.stdout, build.stderr);
     assert!(writ_in(&dir.0, &["check", "app.writ"], &[]).ok);
+
+    // A lock speaks for the functions of its own file only. An entry for `double`
+    // in the lock of app.writ, where `double` is not declared, counts for nothing:
+    // the build goes by the lock of lib/math.writ, and drops the stray entry.
+    let own = dir.read("lib/math.writ.lock");
+    let stray = own.replace("x + x", "x * 2");
+    let entry = &stray[stray.find("\nderived double").unwrap()..];
+    dir.write("app.writ.lock", &format!("{}{}", dir.read("app.writ.lock"), entry));
+    assert!(writ_in(&dir.0, &["check", "app.writ", "--reproduce"], &[]).ok);
+    let build = writ_in(&dir.0, &["build", "app.writ"], &[]);
+    assert!(build.ok && build.stdout.ends_with("wrote app.writ.lock\n"), "{}{}", build.stdout, build.stderr);
+    assert!(!dir.read("app.writ.lock").contains("double") && dir.read("lib/math.writ.lock") == own);
 }
 
 #[test]
@@ -302,6 +314,15 @@ fn diff_against_a_git_revision() {
     assert!(run.stdout.contains("  ~ behaviour     half, quarter now behave differently on some inputs\n"), "{}", run.stdout);
     assert!(run.stdout.contains("changed   fn half(x: Int) -> Int\n    body:\n      - x / 2\n      + (x + 1) / 2\n"), "{}", run.stdout);
     assert!(run.stdout.contains("affected  fn quarter(x: Int) -> Int    (source unchanged)\n"), "{}", run.stdout);
+
+    // A file of the old program is found even where its directory is gone since.
+    assert!(git(&["add", "."]) && git(&["commit", "--quiet", "-m", "third"]));
+    fs::remove_dir_all(dir.0.join("lib")).unwrap();
+    dir.write("math.writ", &MATH.replace("x / 2", "(x + 1) / 2"));
+    dir.write("app.writ", &APP.replace("lib/math.writ", "math.writ"));
+    assert!(writ_in(&dir.0, &["build", "app.writ"], &[]).ok);
+    let run = writ_in(&dir.0, &["diff", "--git", "HEAD", "app.writ"], &[]);
+    assert!(run.ok && run.stdout.contains("No change in meaning"), "{}{}", run.stdout, run.stderr);
 }
 
 #[test]

@@ -762,7 +762,11 @@ impl<'a> Cx<'a> {
             // Only a name that some type gives to a field can be a field here.
             let env = self.env;
             if env.ctors.values().any(|c| (c.is_record || c.name == "Pair") && c.fields.iter().any(|(f, _)| f == name)) {
-                let first = (self.infer(recv, None), recv.span);
+                // The receiver is typed as the argument it is if this turns out to be
+                // a call of a function: what `0.half()` means must not turn on whether
+                // some type of the program has a field called `half`.
+                let hint = self.first_param(name);
+                let first = (self.infer(recv, hint.as_ref()), recv.span);
                 let resolved = self.subst.resolve(&first.0);
                 if let Some((_, ft)) = env.fields_of(&resolved).into_iter().find(|(n, _)| n == name) {
                     // `x.f(a)` calls the value of the field `f`. Saying so in the tree
@@ -1009,6 +1013,22 @@ impl<'a> Cx<'a> {
             Some((_, best)) => d.note(format!("did you mean `{}`?", best)),
             None => d,
         }
+    }
+
+    /// What the function that `name` refers to takes first, where that is
+    /// known before its arguments are.
+    fn first_param(&mut self, name: &str) -> Option<Type> {
+        let params = match (self.local(name), self.env.fns.get(name), builtins::schemes(name)) {
+            (Some(ft), _, _) => match self.subst.head(&ft) {
+                Type::Fn(params, _) => params,
+                _ => return None,
+            },
+            (None, Some(sig), _) => sig.params.iter().map(|(_, t)| t.clone()).collect(),
+            // An overloaded built-in is chosen by its first argument, which so has nothing to go by.
+            (None, None, [only]) => self.subst.instantiate(only).0,
+            _ => return None,
+        };
+        params.into_iter().next()
     }
 
     /// Records that the code here refers to a user function.
@@ -1591,6 +1611,10 @@ type Money = Int
         ok("fn c() -> Shape { Circle(radius: 2) }");
         ok("fn xs() -> List<Float> { [1, 2.5, -3] }");
         ok("fn mean(xs: List<Float>) -> Float { if is_empty(xs) { 0 } else { fsum(xs) / to_float(length(xs)) } }");
+        // The receiver of `x.f()` is an argument like any other, whether or not
+        // some type has a field of that name.
+        ok("fn half(x: Float) -> Float { x / 2 }\nfn one() -> Float { 2.half() }\nfn up(x: Float) -> Float { (1 + x).half().round().to_float() }");
+        ok("type Cut = { half: Int, round: Int }\nfn half(x: Float) -> Float { x / 2 }\nfn one() -> Float { 2.half() }\nfn two(c: Cut) -> Int { c.half + 4.half().round() }");
         fails("fn f(n: Int) -> Float { n }", "but its body produces `Int` [convert with `to_float(…)`]");
         fails("fn f(n: Int) -> Float { 1.5 + n }", "expected `Float`, found `Int` [convert with `to_float(…)`]");
         fails("fn f(n: Int, x: Float) -> Float { n * x }", "expected `Int`, found `Float`");

@@ -256,7 +256,12 @@ fn reach(refs: &BTreeMap<String, BTreeSet<String>>, from: impl IntoIterator<Item
 
 /// The derived functions, each after the derived functions it depends on.
 fn derivation_order(module: &Module, refs: &BTreeMap<String, BTreeSet<String>>) -> Result<Vec<String>, Diag> {
-    let derived: Vec<&FnDecl> = module.fns().filter(|f| f.is_derived()).collect();
+    let mut derived: Vec<&FnDecl> = module.fns().filter(|f| f.is_derived()).collect();
+    // Where nothing else decides, functions go in the order they are declared
+    // in. Between files that must not be the order the files were read in,
+    // which the root decides: a file is placed by the first function it declares.
+    let first_of = |f: &&FnDecl| module.fns().find(|g| module.file_of(g.name_span) == module.file_of(f.name_span)).map(|g| g.name.as_str());
+    derived.sort_by_key(first_of);
     let needs = |f: &FnDecl| -> Vec<String> {
         let reachable = reach(refs, refs[&f.name].iter().cloned());
         derived.iter().map(|d| d.name.clone()).filter(|d| *d != f.name && reachable.contains(d)).collect()
@@ -338,6 +343,20 @@ fn settle(f: &FnDecl, rival: &Rival, which: [&str; 2]) -> Vec<String> {
 fn dilemma(f: &FnDecl, body: &Expr, rival: &Rival) -> Vec<String> {
     let bodies = ["two bodies of similar simplicity fit it:".to_string(), format!("    {}", expr_flat(body.peel())), format!("    {}", expr_flat(rival.body.peel()))];
     bodies.into_iter().chain(settle(f, rival, ["with the first", "with the second"])).collect()
+}
+
+/// What a function that needs a body does while a law about it still waits
+/// for another function to have one.
+#[derive(Clone, Copy, PartialEq)]
+enum Wait {
+    /// It waits: the law may turn down the body its other checks settle on.
+    Always,
+    /// It waits if its other checks leave its body open, and goes ahead if
+    /// they settle it. This is how two functions that a law ties to each
+    /// other get started: the one that is settled without the law goes first.
+    IfOpen,
+    /// It goes ahead on the checks there are.
+    Never,
 }
 
 struct Build<'a> {
@@ -453,9 +472,9 @@ impl<'a> Build<'a> {
     }
 
     /// Gives `f` a body: the pinned one if it is still good, a new one otherwise.
-    /// `None` puts the function off: the checks that can be run now leave its
-    /// body open, and a law about it is still waiting for another function.
-    fn derive(&mut self, program: &mut Program, f: &FnDecl, pinned: Option<&Entry>, may_wait: bool) -> Result<Option<(Entry, FnReport)>, String> {
+    /// `None` puts the function off: it needs a new body, and a law about it
+    /// is still waiting for another function to have one.
+    fn derive(&mut self, program: &mut Program, f: &FnDecl, pinned: Option<&Entry>, wait: Wait) -> Result<Option<(Entry, FnReport)>, String> {
         let laws = self.laws_for(program, f);
         let laws = laws.as_slice();
         let spec = spec_of(self.env, self.module, f);
@@ -506,12 +525,18 @@ impl<'a> Build<'a> {
             return Err(self.error(f.name_span, format!("`{}` has no body in the lock file", f.name), vec!["run `writ build` to derive one".to_string()]));
         }
 
+        // A law about `f` that still waits for another function is a check that
+        // a body has yet to pass. It may turn down the very body the other
+        // checks settle on, so `f` waits for it while waiting can help.
+        let law_waits = crate::spec::laws_about(self.module, &f.name).len() > laws.len();
+        if law_waits && wait == Wait::Always {
+            return Ok(None);
+        }
         let mut tried = Vec::new();
         // Set when search found a body but the spec leaves the choice open.
         let mut open: Option<(Found, Vec<String>)> = None;
         let found = self.search(program, f, &allowed, laws);
-        let settled = matches!(&found, Ok(found) if found.rival.is_none());
-        if may_wait && !settled && crate::spec::laws_about(self.module, &f.name).len() > laws.len() {
+        if law_waits && wait == Wait::IfOpen && !matches!(&found, Ok(found) if found.rival.is_none()) {
             program.set_body(&f.name, None);
             return Ok(None);
         }
@@ -668,10 +693,14 @@ fn build_once(root: &str, read: Read, opts: &mut Options) -> Result<Built, Build
     // Whatever goes wrong before any derivation, the lock files stay as they are.
     let (mut module, sources) = load(root, read).map_err(BuildError::plain)?;
     let mut original = Lock::default();
-    for file in &sources.files {
+    for (index, file) in sources.files.iter().enumerate() {
         let Some(text) = &file.lock else { continue };
         let lock = Lock::parse(text).map_err(|d| BuildError::plain(d.render(text, &format!("{}.lock", file.path))))?;
-        original.entries.extend(lock.entries);
+        // A lock speaks for the functions its own file declares. An entry for
+        // any other function is left over from before that function moved, and
+        // must not stand in for what the lock of its new file says.
+        let own = |entry: &Entry| module.find_fn(&entry.name).is_some_and(|f| module.file_of(f.name_span) == index);
+        original.entries.extend(lock.entries.into_iter().filter(own));
     }
     let pinned = Lock { entries: original.entries.iter().filter(|e| !(opts.fresh && search::is_search(&e.engine))).cloned().collect() };
     let env = check_module(&mut module).map_err(|diags| BuildError::plain(sources.render_all(&diags)))?;
@@ -686,12 +715,14 @@ fn build_once(root: &str, read: Read, opts: &mut Options) -> Result<Built, Build
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
     let mut reports: BTreeMap<String, FnReport> = BTreeMap::new();
 
-    // Derivation goes in rounds. A function whose body the checks leave open
-    // while a law about it waits for another function is put off to the next
-    // round, and so is whatever depends on it. Once a round has given no
-    // function a body, nothing may wait any longer.
+    // Derivation goes in rounds. A function is put off to the next round while
+    // a law about it waits for another function to have a body, and so is
+    // whatever depends on it. Functions that wait for each other would wait
+    // for ever, so a round that gives no function a body makes the next one
+    // less patient: first the functions that their other checks settle go
+    // ahead, then all of them, in order, on the checks there are.
     let mut todo: Vec<&String> = order.iter().collect();
-    let mut may_wait = true;
+    let mut wait = Wait::Always;
     while !todo.is_empty() {
         let mut put_off: Vec<&String> = Vec::new();
         let settled = entries.len();
@@ -707,7 +738,7 @@ fn build_once(root: &str, read: Read, opts: &mut Options) -> Result<Built, Build
                 put_off.push(name);
                 continue;
             }
-            match build.derive(&mut program, f, pinned.get(name), may_wait) {
+            match build.derive(&mut program, f, pinned.get(name), wait) {
                 Ok(Some((entry, report))) => {
                     entries.insert(name.clone(), entry);
                     reports.insert(name.clone(), report);
@@ -719,7 +750,11 @@ fn build_once(root: &str, read: Read, opts: &mut Options) -> Result<Built, Build
                 }
             }
         }
-        may_wait = entries.len() > settled;
+        wait = match (entries.len() > settled, wait) {
+            (true, _) => Wait::Always,
+            (false, Wait::Always) => Wait::IfOpen,
+            (false, _) => Wait::Never,
+        };
         todo = put_off;
     }
     let usable = |names: BTreeSet<String>| !reach(&refs, names).iter().any(|d| without_body.contains(d));
@@ -1212,6 +1247,62 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
         let squares = "fn double(x: Int) -> Int example double(2) == 4 example double(3) == 9\n";
         let err = program(&[("app.writ", &app), ("lib.writ", squares)], &mut opts()).err().unwrap();
         assert!(err.contains("error: law `doubles` does not hold\n  --> app.writ:2:5\n"), "{err}");
+    }
+
+    #[test]
+    fn what_is_derived_does_not_depend_on_where_the_build_starts() {
+        // The examples of `double` settle on `x + x`, which the law turns down: it
+        // holds `double` to a function of the other file. Whichever file is the
+        // root, and so whichever function comes first, `double` waits for it.
+        let a = "import exact from \"b.writ\"\nfn double(x: Int) -> Int example double(2) == 4 example double(5) == 10\nlaw agree(x: Int) { double(x) == exact(x) }\n";
+        let b = "import double from \"a.writ\"\nfn exact(x: Int) -> Int ensures result == abs(x) + abs(x)\nfn twice(x: Int) -> Int { double(x) }\n";
+        let from_a = program(&[("a.writ", a), ("b.writ", b)], &mut opts()).unwrap_or_else(|e| panic!("{e}"));
+        let from_b = program(&[("b.writ", b), ("a.writ", a)], &mut opts()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((body(&from_a, "double").as_str(), body(&from_b, "double").as_str()), ("abs(x + x)", "abs(x + x)"));
+        let lock_of = |built: &Built, path: &str| built.locks.iter().find(|file| file.path == path).unwrap().lock.clone();
+        assert_eq!(lock_of(&from_a, "a.writ"), lock_of(&from_b, "a.writ"));
+        assert_eq!(lock_of(&from_a, "b.writ"), lock_of(&from_b, "b.writ"));
+        // The same within one file, when the law reaches a derived function through a written one:
+        // the order of the declarations does not matter.
+        let double = "fn double(x: Int) -> Int example double(2) == 4 example double(5) == 10\n";
+        let rest = "fn exact(x: Int) -> Int ensures result == abs(x) + abs(x)\nfn same(x: Int) -> Int { exact(x) }\nlaw agree(x: Int) { double(x) == same(x) }\n";
+        for source in [format!("{double}{rest}"), format!("{rest}{double}")] {
+            assert_eq!(body(&built(&source, None, &mut opts()), "double"), "abs(x + x)", "{source}");
+        }
+
+        // Two files whose functions wait for each other, with nothing to settle either:
+        // alone, `p` would be `x + x` and `q` would be `x * x`. One has to go first,
+        // and which one is not for the root to decide.
+        let p = "import q from \"q.writ\"\nfn p(x: Int) -> Int example p(2) == 4\nlaw p_is_q(x: Int) { p(x) == q(x) }\n";
+        let q = "import p from \"p.writ\"\nfn q(x: Int) -> Int intent \"x times x\" example q(2) == 4\nlaw q_is_p(x: Int) { q(x) == p(x) }\n";
+        let loose = || Options { loose: true, ..opts() };
+        assert_eq!(body(&built("fn q(x: Int) -> Int intent \"x times x\" example q(2) == 4", None, &mut loose()), "q"), "x * x");
+        let from_p = program(&[("p.writ", p), ("q.writ", q)], &mut loose()).unwrap_or_else(|e| panic!("{e}"));
+        let from_q = program(&[("q.writ", q), ("p.writ", p)], &mut loose()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((body(&from_p, "p").as_str(), body(&from_p, "q").as_str()), ("x + x", "x + x"));
+        assert_eq!((body(&from_q, "p").as_str(), body(&from_q, "q").as_str()), ("x + x", "x + x"));
+    }
+
+    #[test]
+    fn a_lock_speaks_for_the_functions_of_its_own_file() {
+        let lib = "fn double(x: Int) -> Int example double(2) == 4 example double(5) == 10\n";
+        let app = "import double from \"lib.writ\"\nfn four() -> Int { double(2) }\n";
+        let own = "writ_lock 1\nderived double by \"search/2\" spec \"SPEC\" ask \"ASK\" { x + x }\n";
+        let built_lib = program(&[("lib.writ", lib)], &mut opts()).unwrap();
+        let entry = built_lib.lock.get("double").unwrap();
+        let own = own.replace("SPEC", &entry.spec).replace("ASK", &entry.ask);
+        // `double` used to live in app.writ, and its lock still holds a body for it:
+        // another one, which fits the spec as well. The lock of lib.writ is the one that counts.
+        let stale = own.replace("x + x", "x * 2");
+        let files = [("app.writ", app), ("lib.writ", lib), ("app.writ.lock", stale.as_str()), ("lib.writ.lock", own.as_str())];
+        let b = program(&files, &mut Options { frozen: true, ..opts() }).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((origin(&b, "double"), body(&b, "double").as_str()), (Origin::Locked, "x + x"));
+        // The stale entry is dropped from where it was, and the build writes nothing new for it.
+        assert!(b.locks[0].lock.entries.is_empty() && b.locks[1].lock.render("lib.writ") == built_lib.lock.render("lib.writ"));
+        // Without a lock of its own, the function has no pinned body, whatever other locks say.
+        let err = program(&files[..3], &mut Options { frozen: true, ..opts() }).err().unwrap();
+        assert!(err.contains("`double` has no body in the lock file\n  --> lib.writ:1:4"), "{err}");
+        assert_eq!(body(&program(&files[..3], &mut opts()).unwrap(), "double"), "x + x");
     }
 
     #[test]
