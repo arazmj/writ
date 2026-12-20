@@ -1562,7 +1562,9 @@ impl<'a> Searcher<'a> {
             let fields = env.ctor_fields(ctor, ty);
             let mut binders = Vec::new();
             for (i, (field, field_ty)) in fields.iter().enumerate() {
-                let taken = |name: &str| sig.params.iter().any(|(p, _)| p == name) || builtins::lookup(name).is_some() || env.fns.contains_key(name);
+                // The names the body can refer to. What else the program declares must not matter here.
+                let callable = |name: &str| name == self.f.name || self.f.calls.iter().any(|(helper, _)| helper == name);
+                let taken = |name: &str| sig.params.iter().any(|(p, _)| p == name) || builtins::lookup(name).is_some() || callable(name);
                 let binder = if taken(field) { format!("{}_{}", param, field) } else { field.clone() };
                 let field_vals = worlds.iter().map(|w| match &w.args[index] {
                     Value::Data(d) => d.fields.get(i).cloned(),

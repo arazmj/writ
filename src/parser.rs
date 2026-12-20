@@ -22,7 +22,13 @@ pub struct Parser {
 }
 
 pub fn parse_module(src: &str) -> PResult<Module> {
-    let mut p = Parser::new(src)?;
+    parse_file(src, String::new(), 0)
+}
+
+/// Parses one file of a program. Its spans start at `base`, which keeps them
+/// apart from the spans of the program's other files.
+pub fn parse_file(src: &str, path: String, base: u32) -> PResult<Module> {
+    let mut p = Parser::based(src, base)?;
     let mut decls = Vec::new();
     loop {
         match p.peek() {
@@ -30,10 +36,12 @@ pub fn parse_module(src: &str) -> PResult<Module> {
             Tok::Type => decls.push(Decl::Type(p.type_decl()?)),
             Tok::Fn => decls.push(Decl::Fn(p.fn_decl()?)),
             Tok::Law => decls.push(Decl::Law(p.law_decl()?)),
-            _ => return Err(p.unexpected("expected a declaration (`fn`, `type` or `law`)")),
+            // `import` is a word like any other everywhere but here.
+            Tok::Ident(word) if word == "import" => decls.push(Decl::Import(p.import_decl()?)),
+            _ => return Err(p.unexpected("expected a declaration (`fn`, `type`, `law` or `import`)")),
         }
     }
-    Ok(Module { decls })
+    Ok(Module { decls, files: vec![File { path, base }] })
 }
 
 /// Parses the inside of a function body: statements up to the end of input.
@@ -71,7 +79,15 @@ pub fn parse_type(src: &str) -> PResult<TypeExpr> {
 
 impl Parser {
     pub fn new(src: &str) -> PResult<Parser> {
-        Ok(Parser { toks: lex(src)?, pos: 0, nl: vec![true], depth: 0 })
+        Parser::based(src, 0)
+    }
+
+    /// A parser whose spans are `base` further on than the offsets in `src`.
+    fn based(src: &str, base: u32) -> PResult<Parser> {
+        let moved = |span: Span| Span { start: span.start + base, end: span.end + base };
+        let mut toks = lex(src).map_err(|d| Diag { span: moved(d.span), ..d })?;
+        toks.iter_mut().for_each(|t| t.span = moved(t.span));
+        Ok(Parser { toks, pos: 0, nl: vec![true], depth: 0 })
     }
 
     pub fn peek(&self) -> &Tok {
@@ -144,6 +160,30 @@ impl Parser {
     }
 
     // ---- declarations ---------------------------------------------------
+
+    fn import_decl(&mut self) -> PResult<ImportDecl> {
+        let start = self.bump().span;
+        let shape = "an import is `import name, Type from \"file.writ\"`";
+        let mut names = Vec::new();
+        loop {
+            match self.peek().clone() {
+                Tok::Ident(name) | Tok::UIdent(name) => names.push((name, self.bump().span)),
+                _ => return Err(self.unexpected("expected the name of a function or a type to import").note(shape)),
+            }
+            if !self.eat(&Tok::Comma) {
+                break;
+            }
+        }
+        if !matches!(self.peek(), Tok::Ident(word) if word == "from") {
+            return Err(self.unexpected("expected `from` and the file to import from").note(shape));
+        }
+        self.bump();
+        let Tok::Str(path) = self.peek().clone() else {
+            return Err(self.unexpected("expected the path of the file to import from, in quotes").note(shape));
+        };
+        let path_span = self.bump().span;
+        Ok(ImportDecl { names, path, path_span, span: start.to(path_span), target: 0 })
+    }
 
     fn type_decl(&mut self) -> PResult<TypeDecl> {
         let start = self.bump().span;
@@ -931,5 +971,23 @@ law total_is_additive(a: List<Item>, b: List<Item>) {
         assert_eq!(main.uses[0].0, "io");
         assert_eq!(m.laws().count(), 1);
         assert!(matches!(m.types().nth(3).unwrap().body, TypeBody::Enum(ref v) if v.len() == 2));
+    }
+
+    #[test]
+    fn parses_imports() {
+        let src = "import total, Order from \"lib/shop.writ\"\nimport from from \"../from.writ\"\nfn import(import: Int) -> Int { import }\n";
+        let m = parse_file(src, "app.writ".to_string(), 1000).unwrap();
+        let imports: Vec<String> = m.imports().map(crate::printer::import_decl).collect();
+        assert_eq!(imports, ["import total, Order from \"lib/shop.writ\"", "import from from \"../from.writ\""]);
+        // Spans start where the file does, which is how a span tells its file.
+        assert_eq!(m.imports().next().unwrap().span, Span::new(1000, 1000 + src.find('\n').unwrap()));
+        assert_eq!(m.find_fn("import").unwrap().params[0].name, "import");
+        for (bad, expected) in [("import", "expected the name"), ("import a", "expected `from`"), ("import a, from \"x\"", "expected `from`"), ("import a from x", "expected the path")] {
+            let e = parse_module(bad).unwrap_err();
+            assert!(e.msg.contains(expected) && e.notes[0].contains("an import is"), "{bad}: {e:?}");
+        }
+        let e = parse_file("fn f() { ' }", String::new(), 500).unwrap_err();
+        assert_eq!(e.span, Span::new(509, 510));
+        assert!(parse_module("let x = 1").unwrap_err().msg.contains("expected a declaration (`fn`, `type`, `law` or `import`)"));
     }
 }

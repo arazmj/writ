@@ -1,0 +1,35 @@
+// Times of day, to the minute.
+//
+// This file is a library: it has no `main`, and other files import from it.
+// It is built like any other file, and has a lock file of its own:
+//
+//     writ build examples/clock.writ
+
+type Time = { hour: Int, minute: Int }
+
+fn minutes_of(t: Time) -> Int
+  intent "Minutes since midnight: 60 for each hour, plus the minutes."
+  example minutes_of(Time(0, 0)) == 0
+  example minutes_of(Time(1, 30)) == 90
+  example minutes_of(Time(23, 59)) == 1439
+
+fn time_of(minutes: Int) -> Time
+  requires minutes >= 0
+  example time_of(0) == Time(0, 0)
+  example time_of(90) == Time(1, 30)
+{
+  Time(minutes / 60, minutes % 60)
+}
+
+fn clock(t: Time) -> Text
+  example clock(Time(7, 5)) == "07:05"
+{
+  pad_left(to_text(t.hour), 2, "0") + ":" + pad_left(to_text(t.minute), 2, "0")
+}
+
+// A day has 1,440 minutes: few enough to check this on every one of them.
+law minutes_and_back(minutes: Int)
+  requires minutes >= 0 && minutes < 1440
+{
+  minutes_of(time_of(minutes)) == minutes
+}

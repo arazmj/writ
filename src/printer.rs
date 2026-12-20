@@ -397,6 +397,10 @@ pub fn body_pretty(body: &Expr, indent: usize) -> String {
     Layout { width: WIDTH }.body(body, indent)
 }
 
+pub fn import_decl(i: &ImportDecl) -> String {
+    format!("import {} from {}", i.names.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", "), text_literal(&i.path))
+}
+
 pub fn type_decl(t: &TypeDecl) -> String {
     let field = |f: &FieldDecl| format!("{}: {}", f.name, type_expr(&f.ty));
     let body = match &t.body {

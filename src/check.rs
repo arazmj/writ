@@ -60,6 +60,92 @@ pub struct ModuleEnv {
     pub laws: BTreeMap<String, LawSig>,
     /// Nesting depth of the smallest value of each declared type.
     pub depths: BTreeMap<String, u32>,
+    /// The file that declares each function, type and alias, as an index
+    /// into the files of the program.
+    pub home: BTreeMap<String, usize>,
+    /// For each file, the names it imports.
+    pub imports: Vec<BTreeSet<String>>,
+}
+
+/// The names some code uses, and where: the functions, types and aliases
+/// that a file has to declare or import.
+type Seen = Vec<(String, Span)>;
+
+fn type_names(te: &TypeExpr, out: &mut Seen) {
+    match te {
+        TypeExpr::Name { name, args, span } => {
+            out.push((name.clone(), *span));
+            args.iter().for_each(|arg| type_names(arg, out));
+        }
+        TypeExpr::Fn { params, ret, .. } => params.iter().chain([&**ret]).for_each(|t| type_names(t, out)),
+    }
+}
+
+/// The names that the headers of the declarations use: the types of fields,
+/// parameters and results, and the functions listed in `calls`.
+fn header_names(module: &Module) -> Seen {
+    let mut seen = Seen::new();
+    for decl in &module.decls {
+        let (types, params): (Vec<&TypeExpr>, &[Param]) = match decl {
+            Decl::Type(t) => match &t.body {
+                TypeBody::Record(fields) => (fields.iter().map(|f| &f.ty).collect(), &[]),
+                TypeBody::Enum(variants) => (variants.iter().flat_map(|v| &v.fields).map(|f| &f.ty).collect(), &[]),
+                TypeBody::Alias(te) => (vec![te], &[]),
+            },
+            Decl::Fn(f) => {
+                seen.extend(f.calls.iter().cloned());
+                (f.ret.iter().collect(), &f.params)
+            }
+            Decl::Law(l) => (Vec::new(), &l.params),
+            Decl::Import(_) => continue,
+        };
+        types.into_iter().chain(params.iter().map(|p| &p.ty)).for_each(|te| type_names(te, &mut seen));
+    }
+    seen
+}
+
+/// The complaint about a name that is declared a second time, in the same
+/// file or in another file of the program. `first` is the earlier declaration.
+fn twice(module: &Module, what: &str, name: &str, span: Span, first: Span) -> Diag {
+    let there = module.file_of(first);
+    if there == module.file_of(span) {
+        return Diag::new(span, format!("{} `{}` is declared twice", what, name));
+    }
+    let d = Diag::new(span, format!("{} `{}` is also declared in {}", what, name, module.files[there].path));
+    match name {
+        "main" => d.note("a file with a `main` is a program of its own; import from files that have none"),
+        _ => d.note("the files of a program share their names; rename one of the two"),
+    }
+}
+
+/// A file may use the names it declares and the names it imports, and it
+/// imports only names it uses.
+fn check_imports(module: &Module, env: &ModuleEnv, seen: &Seen, errors: &mut Vec<Diag>) {
+    // Code that does not check may not have got as far as the names it uses.
+    let sound = errors.is_empty();
+    let mut used: BTreeSet<(usize, &str)> = BTreeSet::new();
+    let mut missing: BTreeSet<(usize, &str)> = BTreeSet::new();
+    for (name, span) in seen {
+        let (Some(home), file) = (env.home.get(name), module.file_of(*span)) else { continue };
+        if *home == file {
+            continue;
+        }
+        if env.imports[file].contains(name) {
+            used.insert((file, name));
+        } else if missing.insert((file, name)) {
+            let d = Diag::new(*span, format!("`{}` is not imported here", name));
+            errors.push(match module.imports().find(|import| module.file_of(import.span) == file && import.target == *home) {
+                Some(import) => d.note(format!("add it to the names imported from {}", crate::printer::text_literal(&import.path))),
+                None => d.note(format!("it is declared in {}; import it from there", module.files[*home].path)),
+            });
+        }
+    }
+    for import in module.imports().filter(|_| sound) {
+        let file = module.file_of(import.span);
+        for (name, span) in import.names.iter().filter(|(name, _)| !used.contains(&(file, name.as_str()))) {
+            errors.push(Diag::new(*span, format!("`{}` is imported but never used", name)));
+        }
+    }
 }
 
 impl ModuleEnv {
@@ -205,13 +291,15 @@ pub fn check_module(module: &mut Module) -> Result<ModuleEnv, Vec<Diag>> {
     let env = declare(module, &mut errors);
     // Bodies are only checked against declarations that are themselves sound.
     if errors.is_empty() {
+        let mut seen = header_names(module);
         for decl in &mut module.decls {
             match decl {
-                Decl::Fn(f) => check_fn(&env, f, &mut errors),
-                Decl::Law(l) => check_law(&env, l, &mut errors),
-                Decl::Type(_) => {}
+                Decl::Fn(f) => check_fn(&env, f, &mut errors, &mut seen),
+                Decl::Law(l) => check_law(&env, l, &mut errors, &mut seen),
+                Decl::Type(_) | Decl::Import(_) => {}
             }
         }
+        check_imports(module, &env, &seen, &mut errors);
     }
     if errors.is_empty() {
         Ok(env)
@@ -229,9 +317,10 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
     for t in module.types() {
         if Type::primitive(&t.name).is_some() || Con::from_name(&t.name).is_some() {
             errors.push(Diag::new(t.name_span, format!("`{}` is a built-in type", t.name)));
-        } else if env.types.contains_key(&t.name) || aliases.iter().any(|a| a.name == t.name) {
-            errors.push(Diag::new(t.name_span, format!("type `{}` is declared twice", t.name)));
+        } else if let Some(first) = module.types().find(|first| first.name == t.name).filter(|first| first.name_span != t.name_span) {
+            errors.push(twice(module, "type", &t.name, t.name_span, first.name_span));
         } else {
+            env.home.insert(t.name.clone(), module.file_of(t.name_span));
             match &t.body {
                 TypeBody::Record(_) => {
                     env.types.insert(t.name.clone(), TypeDef::Record);
@@ -341,8 +430,8 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
             errors.push(Diag::new(f.name_span, format!("`{}` is a built-in function; choose another name", f.name)));
             continue;
         }
-        if env.fns.contains_key(&f.name) {
-            errors.push(Diag::new(f.name_span, format!("function `{}` is declared twice", f.name)));
+        if let Some(first) = module.find_fn(&f.name).filter(|first| first.name_span != f.name_span) {
+            errors.push(twice(module, "function", &f.name, f.name_span, first.name_span));
             continue;
         }
         let params = resolve_params(&env, &f.params, errors);
@@ -390,6 +479,7 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
             errors.push(Diag::new(f.name_span, "`main` takes no parameters, returns nothing and has a written body"));
         }
         let calls = f.calls.iter().map(|(n, _)| n.clone()).collect();
+        env.home.insert(f.name.clone(), module.file_of(f.name_span));
         env.fns.insert(f.name.clone(), FnSig { name: f.name.clone(), params, ret, effects, derived: f.is_derived(), calls });
     }
     for f in module.fns() {
@@ -407,12 +497,33 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
         }
     }
     for l in module.laws() {
-        if env.laws.contains_key(&l.name) {
-            errors.push(Diag::new(l.name_span, format!("law `{}` is declared twice", l.name)));
+        if let Some(first) = module.laws().find(|first| first.name == l.name).filter(|first| first.name_span != l.name_span) {
+            errors.push(twice(module, "law", &l.name, l.name_span, first.name_span));
             continue;
         }
         let params = resolve_params(&env, &l.params, errors);
         env.laws.insert(l.name.clone(), LawSig { name: l.name.clone(), params });
+    }
+
+    // A name is imported from the file that declares it.
+    env.imports = vec![BTreeSet::new(); module.files.len().max(1)];
+    for import in module.imports() {
+        for (name, span) in &import.names {
+            if env.home.get(name) == Some(&import.target) {
+                if !env.imports[module.file_of(import.span)].insert(name.clone()) {
+                    errors.push(Diag::new(*span, format!("`{}` is imported twice", name)));
+                }
+                continue;
+            }
+            let d = Diag::new(*span, format!("`{}` is not declared in {}", name, module.files[import.target].path));
+            let case_of = env.ctors.get(name).map(|ctor| &ctor.type_name).filter(|ty| env.home.get(*ty) == Some(&import.target));
+            errors.push(match (case_of, env.home.get(name)) {
+                (Some(ty), _) => d.note(format!("it is a case of `{}`; import `{}`, and its cases come with it", ty, ty)),
+                (None, Some(home)) => d.note(format!("it is declared in {}", module.files[*home].path)),
+                (None, None) if module.laws().any(|law| law.name == *name) => d.note("laws are not imported; a law is checked wherever it is declared"),
+                (None, None) => d,
+            });
+        }
     }
     env
 }
@@ -449,25 +560,26 @@ fn compute_depths(env: &mut ModuleEnv) {
     }
 }
 
-fn check_fn(env: &ModuleEnv, f: &mut FnDecl, errors: &mut Vec<Diag>) {
+fn check_fn(env: &ModuleEnv, f: &mut FnDecl, errors: &mut Vec<Diag>, seen: &mut Seen) {
     let sig = &env.fns[&f.name];
     let params: Vec<(Rc<str>, Type)> = sig.params.iter().map(|(n, t)| (Rc::from(n.as_str()), t.clone())).collect();
     for e in &mut f.requires {
-        check_clause(env, &params, e, "a `requires` clause", errors);
+        check_clause(env, &params, e, "a `requires` clause", errors, seen);
     }
     let mut with_result = params.clone();
     with_result.push((Rc::from("result"), sig.ret.clone()));
     for e in &mut f.ensures {
-        check_clause(env, &with_result, e, "an `ensures` clause", errors);
+        check_clause(env, &with_result, e, "an `ensures` clause", errors, seen);
     }
     for e in &mut f.examples {
-        check_clause(env, &[], e, "an `example`", errors);
+        check_clause(env, &[], e, "an `example`", errors, seen);
         if !free_names(e, &[]).contains(&f.name) {
             errors.push(Diag::new(e.span, format!("this example never calls `{}`", f.name)));
         }
     }
     if let Some(body) = &mut f.body {
-        let checked = check_body(env, sig, body, None);
+        let mut checked = check_body(env, sig, body, None);
+        seen.append(&mut checked.seen);
         errors.extend(checked.errors);
         for (effect, span) in &checked.effects {
             if !sig.effects.contains(effect) {
@@ -482,15 +594,15 @@ fn check_fn(env: &ModuleEnv, f: &mut FnDecl, errors: &mut Vec<Diag>) {
     }
 }
 
-fn check_law(env: &ModuleEnv, law: &mut LawDecl, errors: &mut Vec<Diag>) {
+fn check_law(env: &ModuleEnv, law: &mut LawDecl, errors: &mut Vec<Diag>, seen: &mut Seen) {
     let params: Vec<(Rc<str>, Type)> = env.laws[&law.name].params.iter().map(|(n, t)| (Rc::from(n.as_str()), t.clone())).collect();
     for e in &mut law.requires {
-        check_clause(env, &params, e, "a `requires` clause", errors);
+        check_clause(env, &params, e, "a `requires` clause", errors, seen);
     }
-    check_clause(env, &params, &mut law.body, "a law", errors);
+    check_clause(env, &params, &mut law.body, "a law", errors, seen);
 }
 
-fn check_clause(env: &ModuleEnv, scope: &[(Rc<str>, Type)], e: &mut Expr, what: &'static str, errors: &mut Vec<Diag>) {
+fn check_clause(env: &ModuleEnv, scope: &[(Rc<str>, Type)], e: &mut Expr, what: &'static str, errors: &mut Vec<Diag>, seen: &mut Seen) {
     let mut cx = Cx::new(env);
     cx.pure_context = Some(what);
     cx.scope = scope.to_vec();
@@ -501,12 +613,16 @@ fn check_clause(env: &ModuleEnv, scope: &[(Rc<str>, Type)], e: &mut Expr, what: 
     }
     cx.finish();
     errors.extend(cx.errors);
+    seen.append(&mut cx.seen);
 }
 
 pub struct BodyCheck {
     pub errors: Vec<Diag>,
     /// Effects the body performs, with where each is first performed.
     pub effects: BTreeMap<String, Span>,
+    /// The declared names the body uses. A written body must find them in
+    /// its file or among its imports; a derived body names what it needs.
+    seen: Seen,
 }
 
 /// Checks a function body against its signature. With `allowed`, the body is
@@ -526,7 +642,7 @@ pub fn check_body(env: &ModuleEnv, sig: &FnSig, body: &mut Expr, allowed: Option
         cx.errors.push(with_hint(d, &sig.ret, &found));
     }
     cx.finish();
-    BodyCheck { errors: cx.errors, effects: cx.effects }
+    BodyCheck { errors: cx.errors, effects: cx.effects, seen: cx.seen }
 }
 
 /// Checks a standalone pure expression, as `writ eval` does.
@@ -588,11 +704,12 @@ struct Cx<'a> {
     lambda_depth: u32,
     effects: BTreeMap<String, Span>,
     pending: Vec<(Type, Class, Span)>,
+    seen: Seen,
 }
 
 impl<'a> Cx<'a> {
     fn new(env: &'a ModuleEnv) -> Cx<'a> {
-        Cx { env, subst: Subst::default(), scope: Vec::new(), errors: Vec::new(), allowed: None, pure_context: None, lambda_depth: 0, effects: BTreeMap::new(), pending: Vec::new() }
+        Cx { env, subst: Subst::default(), scope: Vec::new(), errors: Vec::new(), allowed: None, pure_context: None, lambda_depth: 0, effects: BTreeMap::new(), pending: Vec::new(), seen: Seen::new() }
     }
 
     fn err(&mut self, d: Diag) -> Type {
@@ -622,6 +739,7 @@ impl<'a> Cx<'a> {
     }
 
     fn resolve_type(&mut self, te: &TypeExpr) -> Type {
+        type_names(te, &mut self.seen);
         match self.env.resolve_type(te) {
             Ok(t) => t,
             Err(d) => self.err(d),
@@ -895,6 +1013,7 @@ impl<'a> Cx<'a> {
 
     /// Records that the code here refers to a user function.
     fn use_fn(&mut self, name: &str, span: Span) {
+        self.seen.push((name.to_string(), span));
         if let Some(allowed) = self.allowed {
             if !allowed.contains(name) {
                 let list = if allowed.is_empty() { "only built-in functions".to_string() } else { format!("built-ins and: {}", allowed.iter().cloned().collect::<Vec<_>>().join(", ")) };
@@ -1055,6 +1174,7 @@ impl<'a> Cx<'a> {
             };
             return self.err(d);
         };
+        self.seen.push((ctor.type_name.clone(), span));
         let fresh: Vec<Type> = (0..ctor.generics).map(|_| self.subst.fresh()).collect();
         let result = ctor.result.subst_gen(&fresh);
         if let Some(w) = want {
@@ -1122,6 +1242,7 @@ impl<'a> Cx<'a> {
                     }
                     return;
                 };
+                self.seen.push((ctor.type_name.clone(), pat.span));
                 let fresh: Vec<Type> = (0..ctor.generics).map(|_| self.subst.fresh()).collect();
                 self.pattern_type(&ctor.result.subst_gen(&fresh), ty, pat.span);
                 if args.len() != ctor.fields.len() {
@@ -1414,13 +1535,20 @@ type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
 type Money = Int
 ";
 
+    fn messages(checked: Result<ModuleEnv, Vec<Diag>>) -> Vec<String> {
+        checked.err().unwrap_or_default().into_iter().map(|d| if d.notes.is_empty() { d.msg } else { format!("{} [{}]", d.msg, d.notes.join("; ")) }).collect()
+    }
+
     fn errors(src: &str) -> Vec<String> {
         let full = format!("{}{}", PRELUDE, src);
         let mut module = parse_module(&full).unwrap_or_else(|d| panic!("{}", d.render(&full, "test")));
-        match check_module(&mut module) {
-            Ok(_) => Vec::new(),
-            Err(diags) => diags.into_iter().map(|d| if d.notes.is_empty() { d.msg } else { format!("{} [{}]", d.msg, d.notes.join("; ")) }).collect(),
-        }
+        messages(check_module(&mut module))
+    }
+
+    /// The errors of a program of several files; the first is its root.
+    fn program_errors(files: &[(&str, &str)]) -> Vec<String> {
+        let (mut module, _) = crate::load::load(files[0].0, &crate::load::in_memory(files)).unwrap_or_else(|e| panic!("{e}"));
+        messages(check_module(&mut module))
     }
 
     fn ok(src: &str) {
@@ -1587,6 +1715,66 @@ type Money = Int
         ok("type Chain = { next: Option<Chain>, value: Int }\ntype Later = Earlier\ntype Earlier = List<Money>");
         ok("law add_commutes(a: Int, b: Int) { a + b == b + a }");
         fails("law bad(a: Int) { a + 1 }", "a law must be a Bool");
+    }
+
+    const LIB: &str = "type Shape = Dot | Square(side: Int)\ntype Money = Int\nfn dot() -> Shape { Dot }\n\
+                       fn area(s: Shape) -> Int { match s { Dot => 0, Square(side) => side * side } }\nfn half(x: Money) -> Money { x / 2 }\n\
+                       law halves(x: Int) { x < 0 || half(x) * 2 <= x }\n";
+
+    #[test]
+    fn a_file_uses_what_it_declares_and_what_it_imports() {
+        let check = |app: &str| program_errors(&[("app.writ", app), ("lib.writ", LIB)]);
+        let none = Vec::<String>::new();
+        // A function, a type with its cases, and a name given to a type.
+        assert_eq!(check("import area, Shape, Money, half from \"lib.writ\"\nfn big(s: Shape, m: Money) -> Bool { area(s) > half(m) }\nfn unit() -> Shape { Square(1) }"), none);
+        assert_eq!(check("import half from \"lib.writ\"\nfn quarter(x: Int) -> Int calls half example quarter(8) == 2"), none);
+        // A value can be passed on without its type being named.
+        assert_eq!(check("import area, dot from \"lib.writ\"\nfn zero() -> Int { area(dot()) }"), none);
+
+        // Anything else of the other file is out of reach, however it is named.
+        let hint = "`Shape` is not imported here [add it to the names imported from \"lib.writ\"]";
+        assert_eq!(check("import dot from \"lib.writ\"\nfn f(s: Shape) -> Shape { dot() }"), [hint]);
+        assert_eq!(check("import area from \"lib.writ\"\nfn f() -> Int { area(Square(2)) }"), [hint]);
+        assert_eq!(check("import dot from \"lib.writ\"\nfn f() -> Int { match dot() { Dot => 0, _ => 1 } }"), [hint]);
+        assert_eq!(check("import dot from \"lib.writ\"\nfn f() -> Int { let s: Shape = dot()\n 1 }"), [hint]);
+        assert_eq!(check("import dot from \"lib.writ\"\nfn f() -> Int example f() == 0 || area(dot()) == 0 { 0 }"), ["`area` is not imported here [add it to the names imported from \"lib.writ\"]"]);
+        assert_eq!(check("import dot from \"lib.writ\"\nfn f(x: Int) -> Int calls half example f(2) == 1\nfn g() -> Int { area(dot()) }").len(), 2);
+        // Each missing name is reported once for a file.
+        assert_eq!(check("import dot from \"lib.writ\"\nfn f() -> Int { half(half(2)) }\nfn g() -> Bool { dot() == dot() && half(1) == 0 }").len(), 1);
+        // And an import that nothing uses is dead weight on the reader.
+        assert_eq!(check("import area, half from \"lib.writ\"\nfn f() -> Int { half(2) }"), ["`area` is imported but never used"]);
+    }
+
+    #[test]
+    fn an_import_names_what_the_other_file_declares() {
+        let check = |app: &str| program_errors(&[("app.writ", app), ("lib.writ", LIB)]);
+        assert_eq!(check("import nope from \"lib.writ\""), ["`nope` is not declared in lib.writ"]);
+        assert_eq!(check("import Square from \"lib.writ\""), ["`Square` is not declared in lib.writ [it is a case of `Shape`; import `Shape`, and its cases come with it]"]);
+        assert_eq!(check("import halves from \"lib.writ\""), ["`halves` is not declared in lib.writ [laws are not imported; a law is checked wherever it is declared]"]);
+        assert_eq!(check("import half, half from \"lib.writ\"\nfn f() -> Int { half(2) }"), ["`half` is imported twice"]);
+        let other = "import half from \"lib.writ\"\nfn third(x: Int) -> Int { half(x) / 2 }";
+        let found = program_errors(&[("app.writ", "import half, third from \"other.writ\"\nfn f() -> Int { third(half(2)) }"), ("other.writ", other), ("lib.writ", LIB)]);
+        assert_eq!(found, ["`half` is not declared in other.writ [it is declared in lib.writ]"]);
+        // With no import from the file at all, the hint says where the name lives.
+        let found = program_errors(&[("app.writ", "import third from \"other.writ\"\nfn f() -> Int { third(half(2)) }"), ("other.writ", other), ("lib.writ", LIB)]);
+        assert_eq!(found, ["`half` is not imported here [it is declared in lib.writ; import it from there]"]);
+    }
+
+    #[test]
+    fn the_files_of_a_program_share_their_names() {
+        let check = |app: &str| program_errors(&[("app.writ", app), ("lib.writ", LIB)]);
+        let rename = "the files of a program share their names; rename one of the two";
+        let import = "import dot from \"lib.writ\"\nfn d() -> Bool { dot() == dot() }\n";
+        assert_eq!(check(&format!("{import}fn half(x: Int) -> Int {{ x }}")), [format!("function `half` is also declared in app.writ [{rename}]")]);
+        assert_eq!(check(&format!("{import}type Shape = {{ sides: Int }}")), [format!("type `Shape` is also declared in app.writ [{rename}]")]);
+        assert_eq!(check(&format!("{import}law halves(x: Int) {{ x == x }}")), [format!("law `halves` is also declared in app.writ [{rename}]")]);
+        // A file with a `main` is a program, not something to import from.
+        let found = program_errors(&[("app.writ", "import one from \"tool.writ\"\nfn main() uses io { print(one()) }"), ("tool.writ", "fn one() -> Int { 1 }\nfn main() {}")]);
+        assert_eq!(found, ["function `main` is also declared in app.writ [a file with a `main` is a program of its own; import from files that have none]"]);
+        // Files may import from each other.
+        let a = "import twice from \"b.writ\"\nfn once(x: Int) -> Int { x }\nfn four(x: Int) -> Int { twice(twice(x)) }";
+        let b = "import once from \"a.writ\"\nfn twice(x: Int) -> Int { once(x) + once(x) }";
+        assert_eq!(program_errors(&[("a.writ", a), ("b.writ", b)]), Vec::<String>::new());
     }
 
     #[test]

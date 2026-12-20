@@ -168,6 +168,37 @@ that separates the two candidates; a new body comes with what it returns on
 inputs *unlike* the examples; a behavioural change shows inputs, old results
 and new results.
 
+### 3.9 Files share names, and imports say what is used
+
+A program is a root file and every file it imports from. An import lists
+names: `import total, Order from "shop.writ"`. Three rules follow from what
+the language is for.
+
+*The import line is the interface.* A file may name only what it declares
+and what it imports, and may import only what it names. So the top of a file
+states its dependencies exactly, and a new one is a changed line in a
+review. A derived body is not held to this: it is confined already, to the
+built-ins and to the functions its header lists.
+
+*Names are shared, not qualified.* The files of one program cannot declare
+the same function or type twice. That is a real restriction, and it buys
+three things: a name in a spec, a lock file, a diff or an error means one
+thing; moving a function to another file changes nothing it means; and no
+renaming syntax is needed. An import controls what a file sees, never what a
+thing is called.
+
+*A file means the same in every program.* Each file has its own lock file,
+and it would be useless if building `app.writ` and building `shop.writ`
+disagreed about what belongs in `shop.writ.lock`. So nothing a function's
+fingerprint or its derivation depends on may come from the importing side.
+The one place where it could is laws. A law is part of the spec of the
+functions it mentions, and steers their derivation, only when it stands in
+their own file. A law elsewhere is verified as a property of the program,
+and fails the build if it does not hold, but it cannot change what an
+imported function is. CI holds the examples to this: the lock of
+`clock.writ` has to come out the same, byte for byte, when `trip.writ` is
+built and when `clock.writ` is.
+
 ## 4. How a build works
 
 ```text
@@ -207,10 +238,10 @@ canonical texts and hashes them (SHA-256, first 20 hex digits):
   expanded, the intent, the signatures and intents of the `calls` helpers,
   and the definitions of every type involved;
 - the *spec* is the ask plus everything an answer is checked against:
-  `requires`, `ensures`, `example`, each law that mentions the function, the
-  types those involve, and what the checks stand on, which is the source of
-  every other function they can reach and of the laws that shape the derived
-  ones among those.
+  `requires`, `ensures`, `example`, each law in its file that mentions the
+  function, the types those involve, and what the checks stand on, which is
+  the source of every other function they can reach, in any file of the
+  program, and of the laws that shape the derived ones among those.
 
 Comments, blank lines and layout are not part of either. Everything in a
 fingerprint comes from the source, never from the lock, so it does not depend
@@ -559,8 +590,10 @@ rather than trusted, and the diff is defined on meaning.
 
 ## 12. Limits, and what comes next
 
-- **Modules.** A program is one file. Imports, with specs as the interface
-  between files, are the first thing a real project needs.
+- **Modules.** The files of a program share one set of names. There are no
+  namespaces and no packages, so two libraries that both declare `total`
+  cannot be used in one program. A file with a `main` cannot be imported
+  from.
 - **Types.** No user-defined generics and no invariants on types. Today an
   invariant is a predicate function used in `requires`.
 - **Execution.** A tree-walking interpreter with a call depth limit and no

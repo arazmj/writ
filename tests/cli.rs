@@ -37,7 +37,9 @@ impl Scratch {
     }
 
     fn write(&self, name: &str, text: &str) {
-        fs::write(self.0.join(name), text).unwrap();
+        let path = self.0.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, text).unwrap();
     }
 
     fn read(&self, name: &str) -> String {
@@ -55,7 +57,7 @@ const SPEC: &str = "fn double(x: Int) -> Int\n  example double(2) == 4\n  exampl
 
 #[test]
 fn every_example_is_pinned_and_the_search_bodies_reproduce() {
-    for example in ["tour", "shop", "shop_v2", "shapes", "recursion", "text", "gcd"] {
+    for example in ["tour", "shop", "shop_v2", "shapes", "recursion", "clock", "trip", "text", "gcd"] {
         let run = writ(&["check", &format!("examples/{}.writ", example), "--reproduce"]);
         assert!(run.ok, "{example}:\n{}{}", run.stdout, run.stderr);
         assert!(run.stdout.contains("ok: "), "{example}:\n{}", run.stdout);
@@ -77,6 +79,9 @@ fn the_examples_run() {
     assert_eq!(recursion.stdout, "3628800\n6765\n4\n3\n", "{}", recursion.stderr);
     let gcd = writ(&["run", "examples/gcd.writ"]);
     assert_eq!(gcd.stdout, "21\n", "{}", gcd.stderr);
+    // A program of two files: the root says what it imports from the other.
+    let trip = writ(&["run", "examples/trip.writ"]);
+    assert_eq!(trip.stdout, "Oslo 08:25 -> Bergen 15:05\n", "{}", trip.stderr);
 }
 
 #[test]
@@ -141,6 +146,52 @@ fn build_pins_and_check_refuses_to_derive() {
     dir.write("a.writ", "fn main() uses io { print(1) }\n");
     assert!(writ_in(&dir.0, &["build", "a.writ"], &[]).stdout.contains("removed a.writ.lock"));
     assert!(!dir.0.join("a.writ.lock").exists());
+}
+
+const MATH: &str = "fn half(x: Int) -> Int {\n  x / 2\n}\n\nfn double(x: Int) -> Int\n  example double(2) == 4\n  example double(5) == 10\n";
+const APP: &str =
+    "import half from \"lib/math.writ\"\n\nfn quarter(x: Int) -> Int\n  calls half\n  example quarter(8) == 2\n  example quarter(20) == 5\n\nfn main() uses io {\n  print(quarter(100))\n}\n";
+
+#[test]
+fn a_program_of_several_files_keeps_a_lock_for_each() {
+    let dir = Scratch::new("files");
+    dir.write("lib/math.writ", MATH);
+    dir.write("app.writ", APP);
+    let build = writ_in(&dir.0, &["build", "app.writ"], &[]);
+    assert!(build.ok, "{}", build.stderr);
+    // The report goes file by file, the root first, and each file gets its lock.
+    assert!(build.stdout.starts_with("app.writ\n  derived  quarter  search/2  half(half(x))\n"), "{}", build.stdout);
+    assert!(build.stdout.contains("\nlib/math.writ\n  written  half\n  derived  double   search/2  x + x\n"), "{}", build.stdout);
+    assert!(build.stdout.ends_with("wrote app.writ.lock\nwrote lib/math.writ.lock\n"), "{}", build.stdout);
+    assert!(dir.read("app.writ.lock").contains("derived quarter by") && !dir.read("app.writ.lock").contains("double"));
+    assert!(dir.read("lib/math.writ.lock").starts_with("// Lock file for math.writ."));
+    assert_eq!(writ_in(&dir.0, &["run", "app.writ"], &[]).stdout, "25\n");
+    // The other file checks on its own, against the lock the program wrote for it.
+    let alone = writ_in(&dir.0, &["check", "lib/math.writ", "--reproduce"], &[]);
+    assert!(alone.ok && alone.stdout.starts_with("  written  half\n  pinned   double  search/2\n"), "{}{}", alone.stdout, alone.stderr);
+    assert!(writ_in(&dir.0, &["check", "app.writ", "--reproduce"], &[]).ok);
+    assert!(writ_in(&dir.0, &["show", "app.writ"], &[]).stdout.starts_with("import half from \"lib/math.writ\"\n\nfn quarter(x: Int) -> Int\n  calls half\n"));
+    let prompt = writ_in(&dir.0, &["prompt", "app.writ", "quarter"], &[]);
+    assert!(prompt.stdout.contains("Besides the built-ins you may call:\n  fn half(x: Int) -> Int\n"), "{}", prompt.stdout);
+
+    // What a file may use of another is what it imports, and errors point into the right file.
+    dir.write("app.writ", &APP.replace("print(quarter(100))", "print(double(quarter(100)))"));
+    let check = writ_in(&dir.0, &["check", "app.writ"], &[]);
+    assert!(!check.ok && check.stderr.starts_with("error: `double` is not imported here\n  --> app.writ:9:9\n"), "{}", check.stderr);
+    assert!(check.stderr.contains("  = add it to the names imported from \"lib/math.writ\"\n"), "{}", check.stderr);
+    dir.write("app.writ", &APP.replace("lib/math.writ", "lib/maths.writ"));
+    let missing = writ_in(&dir.0, &["check", "app.writ"], &[]);
+    assert!(!missing.ok && missing.stderr.starts_with("error: cannot read lib/maths.writ: "), "{}", missing.stderr);
+    assert!(missing.stderr.contains("  --> app.writ:1:18\n"), "{}", missing.stderr);
+    dir.write("app.writ", APP);
+
+    // A change in the other file is a change to this program: the pin of `quarter` stood on `half` as it was.
+    dir.write("lib/math.writ", &MATH.replace("x / 2", "(x + 1) / 2"));
+    let check = writ_in(&dir.0, &["check", "app.writ"], &[]);
+    assert!(!check.ok && check.stderr.contains("the pinned body of `quarter` was derived for a different spec\n  --> app.writ:3:4\n"), "{}", check.stderr);
+    let build = writ_in(&dir.0, &["build", "app.writ"], &[]);
+    assert!(build.ok && build.stdout.contains("  derived  quarter  search/2  half(half(x))\n") && build.stdout.ends_with("wrote app.writ.lock\n"), "{}{}", build.stdout, build.stderr);
+    assert!(writ_in(&dir.0, &["check", "app.writ"], &[]).ok);
 }
 
 #[test]
@@ -237,6 +288,20 @@ fn diff_against_a_git_revision() {
     assert!(run.stdout.contains("    body:\n      - x + x\n      + x * x\n    behaviour: differs on "), "{}", run.stdout);
     let missing = writ_in(&dir.0, &["diff", "--git", "HEAD", "b.writ"], &[]);
     assert!(!missing.ok && missing.stderr.contains("b.writ does not exist at HEAD"), "{}", missing.stderr);
+
+    // The revision is read for every file of the program, so a change in an
+    // imported file shows in the functions that stand on it.
+    dir.write("lib/math.writ", MATH);
+    dir.write("app.writ", APP);
+    assert!(writ_in(&dir.0, &["build", "app.writ"], &[]).ok);
+    assert!(git(&["add", "."]) && git(&["commit", "--quiet", "-m", "second"]));
+    dir.write("lib/math.writ", &MATH.replace("x / 2", "(x + 1) / 2"));
+    assert!(writ_in(&dir.0, &["build", "app.writ"], &[]).ok);
+    let run = writ_in(&dir.0, &["diff", "--git", "HEAD", "app.writ"], &[]);
+    assert!(run.ok, "{}", run.stderr);
+    assert!(run.stdout.contains("  ~ behaviour     half, quarter now behave differently on some inputs\n"), "{}", run.stdout);
+    assert!(run.stdout.contains("changed   fn half(x: Int) -> Int\n    body:\n      - x / 2\n      + (x + 1) / 2\n"), "{}", run.stdout);
+    assert!(run.stdout.contains("affected  fn quarter(x: Int) -> Int    (source unchanged)\n"), "{}", run.stdout);
 }
 
 #[test]

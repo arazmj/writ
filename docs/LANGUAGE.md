@@ -4,8 +4,9 @@ Writ 0.1. For the reasoning behind the design see [DESIGN.md](DESIGN.md).
 
 ## 1. A program
 
-A program is one `.writ` file: a list of type, function and law declarations,
-in any order. Functions and types may be used before they are declared.
+A program is a `.writ` file and the files it imports from. A file is a list
+of declarations: imports, types, functions and laws, in any order. Functions
+and types may be used before they are declared.
 
 ```writ
 // Comments run from two slashes to the end of the line.
@@ -27,6 +28,41 @@ fn main() uses io {
 
 Names of values, functions and fields start with a lower-case letter. Names
 of types and constructors start with an upper-case letter.
+
+### Imports
+
+```writ
+import Time, minutes_of, time_of, clock from "clock.writ"
+```
+
+An import names functions and types that another file declares, and makes
+them usable in this one. The path is relative to the importing file and is
+written with `/`.
+
+- A file can name only what it declares and what it imports. Using anything
+  else of another file is an error, and so is importing a name and not using
+  it. The import lines of a file therefore say exactly what it depends on.
+- Importing an enum brings its cases, and importing a record brings its
+  constructor. A name given to a type (`type Money = Int`) is imported like
+  a type. Laws are not imported.
+- Naming is what needs the import. A value can be passed on without it:
+  with `dot` imported and `Shape` not, `area(dot())` is fine and
+  `let s: Shape = dot()` is not.
+- The files of a program share one set of names. Two of them cannot both
+  declare a function `total` or a type `Order`, whether or not anything
+  imports them. An import says what a file uses; it never renames.
+- A file with a `main` is a program of its own. Import from files that have
+  none.
+- Files may import from each other.
+- `import` and `from` are ordinary names everywhere else.
+
+The program that `writ build app.writ` builds is `app.writ` and every file
+reached from it through imports. All of it is checked, and every law in it
+is verified, whether `app.writ` uses it or not.
+
+A derived body follows the rule it always did: it may call built-ins and the
+functions its header lists after `calls`. Those must be declared in its file
+or imported into it.
 
 ## 2. Types
 
@@ -129,6 +165,12 @@ law subtotal_adds_up(a: List<Item>, b: List<Item>) {
 A law is a `Bool` expression that must hold for all values of its parameters.
 A law is a check on every function it mentions: a body derived for any of
 them must make the law hold, and the law is part of their specs.
+
+That goes for the functions declared in the same file as the law. A law
+about an imported function is verified like any other, and a build fails if
+it does not hold, but it is not part of that function's spec and does not
+steer its derivation: a function means the same in every program that
+imports it.
 
 A law may have `requires` clauses. It then says nothing about inputs that
 break them:
@@ -397,6 +439,11 @@ writ diff --git <rev> <file>  the same, against a revision in git
 writ prompt <file> <fn>       print what the model engine would be asked for <fn>
 ```
 
+`<file>` is the root of a program. Every command works on the whole program:
+`build` and `check` cover each file the root imports from and each file's
+lock, `diff` compares every function of the two programs, and `eval` can
+call any function of any file. `show` lists the root file.
+
 | Option | Meaning |
 | --- | --- |
 | `--llm` | Let a language model try what the search engine cannot derive. |
@@ -445,3 +492,9 @@ searched body that was replaced by another passing one.
 When a build fails, the lock is still written, with the entries that passed
 in that build and the earlier pins of the rest, so that nothing already
 derived has to be derived again.
+
+Each file of a program has a lock file of its own, next to it, with the
+bodies of the functions that file declares. A build of the program reads and
+writes all of them. The lock of a file does not depend on which program it
+was built in: a file that three programs import from has one lock, and each
+of the three builds agrees with it.

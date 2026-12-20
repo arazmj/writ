@@ -11,6 +11,7 @@ pub mod interp;
 pub mod json;
 pub mod lexer;
 pub mod llm;
+pub mod load;
 pub mod lock;
 pub mod parser;
 pub mod printer;

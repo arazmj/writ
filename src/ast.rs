@@ -322,19 +322,69 @@ pub struct LawDecl {
     pub name_span: Span,
 }
 
+/// `import total, Order from "shop.writ"`: names that another file declares
+/// and this one may use.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ImportDecl {
+    pub names: Vec<(String, Span)>,
+    /// As written: relative to the importing file, with `/` between its parts.
+    pub path: String,
+    pub path_span: Span,
+    pub span: Span,
+    /// The imported file, as an index into the files of the program.
+    pub target: usize,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Decl {
+    Import(ImportDecl),
     Type(TypeDecl),
     Fn(FnDecl),
     Law(LawDecl),
 }
 
+impl Decl {
+    pub fn span(&self) -> Span {
+        match self {
+            Decl::Import(i) => i.span,
+            Decl::Type(t) => t.span,
+            Decl::Fn(f) => f.span,
+            Decl::Law(l) => l.span,
+        }
+    }
+}
+
+/// One file of a program.
+#[derive(Clone, Debug, PartialEq)]
+pub struct File {
+    pub path: String,
+    /// Where the file starts among the spans of the program. Each file has a
+    /// range of its own, so a span says which file it lies in.
+    pub base: u32,
+}
+
+/// The declarations of a program: those of its root file, followed by those
+/// of every file it imports from, directly or not.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct Module {
     pub decls: Vec<Decl>,
+    /// The root file first.
+    pub files: Vec<File>,
 }
 
 impl Module {
+    /// The file a span lies in, as an index into `files`.
+    pub fn file_of(&self, span: Span) -> usize {
+        self.files.iter().rposition(|file| file.base <= span.start).unwrap_or(0)
+    }
+
+    pub fn imports(&self) -> impl Iterator<Item = &ImportDecl> {
+        self.decls.iter().filter_map(|d| match d {
+            Decl::Import(i) => Some(i),
+            _ => None,
+        })
+    }
+
     pub fn types(&self) -> impl Iterator<Item = &TypeDecl> {
         self.decls.iter().filter_map(|d| match d {
             Decl::Type(t) => Some(t),

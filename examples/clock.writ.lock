@@ -1,0 +1,8 @@
+// Lock file for clock.writ. Written by `writ build`; do not edit.
+// Each body below was derived by the compiler and is re-verified on every build.
+writ_lock 1
+
+derived minutes_of by "search/2" spec "334073ca8b8fc5bb4e6d" ask "061db2246c05e96570a8"
+{
+  t.minute + t.hour * 60
+}

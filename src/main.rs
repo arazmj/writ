@@ -4,10 +4,9 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use writ::diff::{diff, Side};
-use writ::driver::{self, Built, Options, Origin, Report};
+use writ::driver::{self, Built, FileLock, Options, Origin, Report};
 use writ::interp::RealHost;
 use writ::llm;
-use writ::lock::Lock;
 
 const USAGE: &str = "Writ: the reviewable spec is the source; the compiler derives the rest.
 
@@ -115,50 +114,44 @@ fn options(args: &Args) -> Result<Options, String> {
     Ok(opts)
 }
 
-fn lock_path(file: &str) -> String {
-    format!("{}.lock", file)
-}
-
 fn read(file: &str) -> Result<String, String> {
-    fs::read_to_string(file).map_err(|e| format!("error: cannot read {}: {}\n", file, e))
+    fs::read_to_string(file).map_err(|e| e.to_string())
 }
 
-fn load(file: &str, opts: &mut Options) -> Result<(Built, Option<String>), String> {
-    let source = read(file)?;
-    let lock_text = fs::read_to_string(lock_path(file)).ok();
-    match driver::build(file, &source, lock_text.as_deref(), opts) {
-        Ok(built) => Ok((built, lock_text)),
-        Err(failure) => {
-            // Bodies that were derived and verified before the failure are
-            // pinned anyway: the next build will not have to derive them again.
-            let mut message = failure.message;
-            if !opts.frozen && !failure.lock.entries.is_empty() {
-                if let Some(line) = save_lock(file, &failure.lock, lock_text.as_deref())? {
-                    message.push_str(&format!("\n{} with the bodies that were verified\n", line));
-                }
+/// Builds the program whose root file is `file`, reading its files from disk.
+fn load(file: &str, opts: &mut Options) -> Result<Built, String> {
+    driver::build_files(file, &read, opts).map_err(|failure| {
+        // Bodies that were derived and verified before the failure are
+        // pinned anyway: the next build will not have to derive them again.
+        let kept: Vec<FileLock> = failure.locks.into_iter().filter(|file| !opts.frozen && !file.lock.entries.is_empty()).collect();
+        match save_locks(&kept) {
+            Ok(lines) => lines.iter().fold(failure.message, |message, line| format!("{}\n{} with the bodies that were verified\n", message, line)),
+            Err(error) => format!("{}\n{}", failure.message, error),
+        }
+    })
+}
+
+/// Writes the lock file of each file of a program, where it changed. Returns
+/// a line for each one written or removed.
+fn save_locks(locks: &[FileLock]) -> Result<Vec<String>, String> {
+    let mut lines = Vec::new();
+    for FileLock { path: file, lock, before } in locks {
+        let path = format!("{}.lock", file);
+        if lock.entries.is_empty() {
+            if before.is_some() {
+                fs::remove_file(&path).map_err(|e| format!("error: cannot remove {}: {}\n", path, e))?;
+                lines.push(format!("removed {}", path));
             }
-            Err(message)
+            continue;
+        }
+        let name = Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
+        let text = lock.render(&name);
+        if before.as_deref() != Some(text.as_str()) {
+            fs::write(&path, text).map_err(|e| format!("error: cannot write {}: {}\n", path, e))?;
+            lines.push(format!("wrote {}", path));
         }
     }
-}
-
-/// Writes the lock file if it changed. Returns a line saying so.
-fn save_lock(file: &str, lock: &Lock, before: Option<&str>) -> Result<Option<String>, String> {
-    let path = lock_path(file);
-    if lock.entries.is_empty() {
-        if before.is_some() {
-            fs::remove_file(&path).map_err(|e| format!("error: cannot remove {}: {}\n", path, e))?;
-            return Ok(Some(format!("removed {}", path)));
-        }
-        return Ok(None);
-    }
-    let name = Path::new(file).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| file.to_string());
-    let text = lock.render(&name);
-    if before == Some(text.as_str()) {
-        return Ok(None);
-    }
-    fs::write(&path, text).map_err(|e| format!("error: cannot write {}: {}\n", path, e))?;
-    Ok(Some(format!("wrote {}", path)))
+    Ok(lines)
 }
 
 fn group(n: u64) -> String {
@@ -189,33 +182,12 @@ fn render_report(report: &Report) -> String {
     let mut out = String::new();
     let name_width = report.fns.iter().map(|f| f.name.len()).chain(report.laws.iter().map(|law| law.name.len())).max().unwrap_or(0);
     let engine_width = report.fns.iter().map(|f| f.engine.len()).max().unwrap_or(0);
-    for f in &report.fns {
-        let origin = match f.origin {
-            Origin::Written => "written",
-            Origin::Locked => "pinned",
-            Origin::Kept => "kept",
-            Origin::Derived => "derived",
-        };
-        let body = if f.origin == Origin::Derived { clip(&f.body, 88) } else { String::new() };
-        out.push_str(format!("  {:<8} {:<nw$}  {:<ew$}  {}", origin, f.name, f.engine, body, nw = name_width, ew = engine_width).trim_end());
-        out.push('\n');
-        for note in &f.notes {
-            out.push_str(&format!("  {:<8} {:<nw$}  ({})\n", "", "", clip(note, 100), nw = name_width));
+    // A program of several files is reported file by file.
+    for (file, path) in report.files.iter().enumerate() {
+        if report.files.len() > 1 {
+            out.push_str(&format!("{}\n", path));
         }
-        // Checked on every input there is, which is more than a sample can say.
-        if f.checked.all && f.checked.cases > 0 {
-            out.push_str(&format!("  {:<8} {:<nw$}  (checked on all {} it accepts)\n", "", "", plural(f.checked.cases, "input"), nw = name_width));
-        }
-        // What a new body does on inputs the spec does not mention.
-        let joined = f.samples.join("; ");
-        let lines = if joined.len() <= 90 { vec![joined] } else { f.samples.clone() };
-        for sample in lines.iter().filter(|l| !l.is_empty()) {
-            out.push_str(&format!("  {:<8} {:<nw$}  so {}\n", "", "", sample, nw = name_width));
-        }
-    }
-    for law in &report.laws {
-        let all = if law.all { "all " } else { "" };
-        out.push_str(&format!("  {:<8} {:<nw$}  holds on {}{}\n", "law", law.name, all, plural(law.cases, "input"), nw = name_width));
+        render_file(report, file, name_width, engine_width, &mut out);
     }
     for warning in &report.warnings {
         out.push_str(&format!("warning: {}\n", warning));
@@ -248,6 +220,38 @@ fn render_report(report: &Report) -> String {
     out
 }
 
+/// The functions and laws of one file of the program.
+fn render_file(report: &Report, file: usize, name_width: usize, engine_width: usize, out: &mut String) {
+    for f in report.fns.iter().filter(|f| f.file == file) {
+        let origin = match f.origin {
+            Origin::Written => "written",
+            Origin::Locked => "pinned",
+            Origin::Kept => "kept",
+            Origin::Derived => "derived",
+        };
+        let body = if f.origin == Origin::Derived { clip(&f.body, 88) } else { String::new() };
+        out.push_str(format!("  {:<8} {:<nw$}  {:<ew$}  {}", origin, f.name, f.engine, body, nw = name_width, ew = engine_width).trim_end());
+        out.push('\n');
+        for note in &f.notes {
+            out.push_str(&format!("  {:<8} {:<nw$}  ({})\n", "", "", clip(note, 100), nw = name_width));
+        }
+        // Checked on every input there is, which is more than a sample can say.
+        if f.checked.all && f.checked.cases > 0 {
+            out.push_str(&format!("  {:<8} {:<nw$}  (checked on all {} it accepts)\n", "", "", plural(f.checked.cases, "input"), nw = name_width));
+        }
+        // What a new body does on inputs the spec does not mention.
+        let joined = f.samples.join("; ");
+        let lines = if joined.len() <= 90 { vec![joined] } else { f.samples.clone() };
+        for sample in lines.iter().filter(|l| !l.is_empty()) {
+            out.push_str(&format!("  {:<8} {:<nw$}  so {}\n", "", "", sample, nw = name_width));
+        }
+    }
+    for law in report.laws.iter().filter(|law| law.file == file) {
+        let all = if law.all { "all " } else { "" };
+        out.push_str(&format!("  {:<8} {:<nw$}  holds on {}{}\n", "law", law.name, all, plural(law.cases, "input"), nw = name_width));
+    }
+}
+
 /// The contents of a file at a git revision, if it exists there.
 fn git_show(rev: &str, file: &str) -> Result<Option<String>, String> {
     let path = Path::new(file);
@@ -270,38 +274,32 @@ fn command(args: Args) -> Result<(), String> {
     match name {
         "build" => {
             expect_args(&args, 1, "build <file> [--llm] [--loose] [--frozen]")?;
-            let file = &args.positional[1];
             let mut opts = options(&args)?;
-            let (built, before) = load(file, &mut opts)?;
+            let built = load(&args.positional[1], &mut opts)?;
             print!("{}", render_report(&built.report));
             if !opts.frozen {
-                if let Some(line) = save_lock(file, &built.lock, before.as_deref())? {
-                    println!("{}", line);
-                }
+                save_locks(&built.locks)?.iter().for_each(|line| println!("{}", line));
             }
             Ok(())
         }
         "check" => {
             expect_args(&args, 1, "check <file> [--reproduce]")?;
             let mut opts = Options { frozen: true, ..options(&args)? };
-            let (built, _) = load(&args.positional[1], &mut opts)?;
+            let built = load(&args.positional[1], &mut opts)?;
             print!("{}", render_report(&built.report));
             Ok(())
         }
         "run" | "eval" => {
             expect_args(&args, if name == "run" { 1 } else { 2 }, if name == "run" { "run <file> [--llm] [--frozen] [-- args]" } else { "eval <file> <expr>" })?;
-            let file = &args.positional[1];
             let mut opts = options(&args)?;
-            let (built, before) = load(file, &mut opts)?;
+            let built = load(&args.positional[1], &mut opts)?;
             // The program owns standard output; say only what the build changed.
             let changed = built.report.fns.iter().any(|f| matches!(f.origin, Origin::Derived | Origin::Kept));
             if changed || !built.report.warnings.is_empty() {
                 eprint!("{}", render_report(&built.report));
             }
             if !opts.frozen {
-                if let Some(line) = save_lock(file, &built.lock, before.as_deref())? {
-                    eprintln!("{}", line);
-                }
+                save_locks(&built.locks)?.iter().for_each(|line| eprintln!("{}", line));
             }
             if name == "run" {
                 driver::run_main(&built, Box::new(RealHost::new(args.program_args.clone())))
@@ -313,29 +311,27 @@ fn command(args: Args) -> Result<(), String> {
         "show" => {
             expect_args(&args, 1, "show <file>")?;
             let mut opts = Options { frozen: true, ..options(&args)? };
-            let (built, _) = load(&args.positional[1], &mut opts)?;
+            let built = load(&args.positional[1], &mut opts)?;
             print!("{}", driver::show(&built));
             Ok(())
         }
         "diff" => {
             let limits = options(&args)?.limits;
-            let (old_label, old_source, old_lock, new_file) = match &args.git {
+            let report = match &args.git {
                 Some(rev) => {
                     expect_args(&args, 1, "diff --git <rev> <file>")?;
                     let file = &args.positional[1];
-                    let source = git_show(rev, file)?.ok_or_else(|| format!("error: {} does not exist at {}\n", file, rev))?;
-                    (format!("{} at {}", file, rev), source, git_show(rev, &lock_path(file))?, file)
+                    // The program as it was then: every file of it comes from the revision.
+                    let at_rev = |path: &str| git_show(rev, path)?.ok_or_else(|| format!("it does not exist at {}", rev));
+                    at_rev(file).map_err(|_| format!("error: {} does not exist at {}\n", file, rev))?;
+                    diff(Side { label: &format!("{} at {}", file, rev), root: file, read: &at_rev }, Side { label: file, root: file, read: &read }, limits)?
                 }
                 None => {
                     expect_args(&args, 2, "diff <old> <new>   or   diff --git <rev> <file>")?;
-                    let file = &args.positional[1];
-                    (file.clone(), read(file)?, fs::read_to_string(lock_path(file)).ok(), &args.positional[2])
+                    let (old, new) = (&args.positional[1], &args.positional[2]);
+                    diff(Side { label: old, root: old, read: &read }, Side { label: new, root: new, read: &read }, limits)?
                 }
             };
-            let (new_source, new_lock) = (read(new_file)?, fs::read_to_string(lock_path(new_file)).ok());
-            let old = Side { label: &old_label, source: &old_source, lock: old_lock.as_deref() };
-            let new = Side { label: new_file, source: &new_source, lock: new_lock.as_deref() };
-            let report = diff(old, new, limits)?;
             print!("{}", report.text);
             let found = |kind: &str, items: &[String]| args.fail_on.iter().any(|k| k == kind) && !items.is_empty();
             if found("capability", &report.risks.capabilities) || found("weaker", &report.risks.weakened) || found("behaviour", &report.risks.behaviour) {
@@ -346,9 +342,8 @@ fn command(args: Args) -> Result<(), String> {
         "prompt" => {
             expect_args(&args, 2, "prompt <file> <fn>")?;
             let file = &args.positional[1];
-            let source = read(file)?;
-            let mut module = writ::parser::parse_module(&source).map_err(|d| d.render(&source, file))?;
-            let env = writ::check::check_module(&mut module).map_err(|d| writ::diag::render_all(&d, &source, file))?;
+            let (mut module, sources) = writ::load::load(file, &read)?;
+            let env = writ::check::check_module(&mut module).map_err(|diags| sources.render_all(&diags))?;
             let f = module.find_fn(&args.positional[2]).ok_or_else(|| format!("error: {} has no function `{}`\n", file, args.positional[2]))?;
             println!("{}\n{}", llm::system_prompt(), llm::user_prompt(&env, &module, f));
             Ok(())

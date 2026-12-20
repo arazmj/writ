@@ -5,6 +5,10 @@
 //! the pinned bodies against the spec and reports. Bodies are derived only for
 //! functions whose spec has no pinned body, and only when the build is not
 //! frozen.
+//!
+//! A program of several files is built as a whole. Each file has a lock file
+//! of its own, which holds the bodies of the functions that file declares, and
+//! holds the same ones whichever program the file is built in.
 
 use crate::ast::*;
 use crate::check::{check_body, check_expr, check_module, ModuleEnv};
@@ -12,9 +16,10 @@ use crate::diag::{render_all, Diag, Span};
 use crate::interp::{Host, Interp, Program};
 use crate::lexer::{lex, Tok};
 use crate::llm::{self, Oracle, Usage};
+use crate::load::{in_memory, load, Read, Sources};
 use crate::lock::{Entry, Lock};
-use crate::parser::{normalize_body, parse_expr, parse_module};
-use crate::printer::{body_pretty, expr_flat, fn_clauses, fn_signature, law_clauses, law_signature, type_decl};
+use crate::parser::{normalize_body, parse_expr};
+use crate::printer::{body_pretty, expr_flat, fn_clauses, fn_signature, import_decl, law_clauses, law_signature, type_decl};
 use crate::search::{self, Budget, Searcher, Step};
 use crate::spec::spec_of;
 use crate::value::{Env, Value};
@@ -89,6 +94,8 @@ pub enum Origin {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LawReport {
     pub name: String,
+    /// The file that declares it, as an index into the files of the program.
+    pub file: usize,
     /// The inputs it was checked on.
     pub cases: usize,
     /// True when those are all the inputs there are.
@@ -98,6 +105,8 @@ pub struct LawReport {
 #[derive(Clone, Debug)]
 pub struct FnReport {
     pub name: String,
+    /// The file that declares it, as an index into the files of the program.
+    pub file: usize,
     pub origin: Origin,
     /// The engine that produced the body; empty for written functions.
     pub engine: String,
@@ -113,6 +122,8 @@ pub struct FnReport {
 
 #[derive(Clone, Debug, Default)]
 pub struct Report {
+    /// The files of the program, the root first.
+    pub files: Vec<String>,
     pub fns: Vec<FnReport>,
     /// Each law and the number of inputs it was checked on.
     pub laws: Vec<LawReport>,
@@ -122,12 +133,26 @@ pub struct Report {
     pub llm: Usage,
 }
 
+/// The lock of one file of a program.
+#[derive(Debug)]
+pub struct FileLock {
+    /// The path of the file whose derived bodies these are.
+    pub path: String,
+    pub lock: Lock,
+    /// The text of its lock file as the build found it.
+    pub before: Option<String>,
+}
+
 pub struct Built {
     pub module: Module,
     pub env: ModuleEnv,
     pub program: Program,
+    /// Every derived body of the program.
     pub lock: Lock,
+    /// The same bodies, file by file.
+    pub locks: Vec<FileLock>,
     pub report: Report,
+    pub sources: Sources,
 }
 
 /// A build that did not succeed.
@@ -136,14 +161,22 @@ pub struct BuildError {
     /// What is wrong, rendered for the terminal.
     pub message: String,
     /// The bodies that are verified and worth keeping all the same: what was
-    /// derived before the failure, plus the pinned bodies the build never got to.
-    pub lock: Lock,
+    /// derived before the failure, plus the pinned bodies the build never got
+    /// to. Empty when the build stopped before it derived anything.
+    pub locks: Vec<FileLock>,
 }
 
 impl BuildError {
     fn plain(message: String) -> BuildError {
-        BuildError { message, lock: Lock::default() }
+        BuildError { message, locks: Vec::new() }
     }
+}
+
+/// The derived bodies of each file of a program, as its lock file is to hold them.
+fn file_locks(sources: &Sources, module: &Module, lock: &Lock) -> Vec<FileLock> {
+    let home = |entry: &Entry| module.find_fn(&entry.name).map(|f| module.file_of(f.name_span));
+    let of_file = |index: usize| Lock { entries: lock.entries.iter().filter(|entry| home(entry) == Some(index)).cloned().collect() };
+    sources.files.iter().enumerate().map(|(index, file)| FileLock { path: file.path.clone(), lock: of_file(index), before: file.lock.clone() }).collect()
 }
 
 impl std::fmt::Display for BuildError {
@@ -308,8 +341,7 @@ fn dilemma(f: &FnDecl, body: &Expr, rival: &Rival) -> Vec<String> {
 }
 
 struct Build<'a> {
-    path: &'a str,
-    source: &'a str,
+    sources: &'a Sources,
     env: &'a ModuleEnv,
     module: &'a Module,
     refs: &'a BTreeMap<String, BTreeSet<String>>,
@@ -319,7 +351,7 @@ struct Build<'a> {
 
 impl<'a> Build<'a> {
     fn error(&self, span: Span, headline: String, notes: Vec<String>) -> String {
-        Diag { span, msg: headline, notes }.render(self.source, self.path)
+        self.sources.render(&Diag { span, msg: headline, notes })
     }
 
     fn failure(&self, fallback: Span, failure: &Failure) -> String {
@@ -432,6 +464,7 @@ impl<'a> Build<'a> {
         let entry = |engine: &str, body: &Expr| Entry { name: f.name.clone(), engine: engine.to_string(), spec: spec.spec.clone(), ask: spec.ask.clone(), body: body.clone() };
         let report = |origin: Origin, engine: &str, body: &Expr, checked: Checked, notes: Vec<String>| FnReport {
             name: f.name.clone(),
+            file: self.module.file_of(f.name_span),
             origin,
             engine: engine.to_string(),
             body: expr_flat(body.peel()),
@@ -595,16 +628,24 @@ impl<'a> Build<'a> {
     }
 }
 
-/// Builds a module: checks it, gives every derived function a body, and
-/// verifies everything.
+/// Builds a program of one file, given as text.
 pub fn build(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Options) -> Result<Built, BuildError> {
-    let mut built = build_once(path, source, lock_text, opts)?;
+    let lock_path = format!("{}.lock", path);
+    let files: Vec<(&str, &str)> = [(path, source)].into_iter().chain(lock_text.map(|lock| (lock_path.as_str(), lock))).collect();
+    let read = in_memory(&files);
+    build_files(path, &read, opts)
+}
+
+/// Builds the program whose root file is `root`: checks it, gives every
+/// derived function a body, and verifies everything.
+pub fn build_files(root: &str, read: Read, opts: &mut Options) -> Result<Built, BuildError> {
+    let mut built = build_once(root, read, opts)?;
     if opts.reproduce {
         // From nothing, the search engine must arrive at the bodies it is credited with.
         let mut scratch = Options { fresh: true, loose: true, limits: opts.limits, budget: opts.budget, ..Options::default() };
-        let again = match build_once(path, source, lock_text, &mut scratch) {
+        let again = match build_once(root, read, &mut scratch) {
             Ok(again) => again,
-            Err(e) => return Err(BuildError { message: format!("error: the lock file cannot be reproduced, because a build from nothing fails:\n\n{}", e.message), lock: built.lock }),
+            Err(e) => return Err(BuildError { message: format!("error: the lock file cannot be reproduced, because a build from nothing fails:\n\n{}", e.message), locks: built.locks }),
         };
         built.report.searched += again.report.searched;
         let flat = |entry: &Entry| expr_flat(entry.body.peel());
@@ -613,31 +654,33 @@ pub fn build(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Optio
             let derived = again.lock.get(&f.name).map(flat).unwrap_or_default();
             if derived != flat(pinned) {
                 let notes = vec![format!("pinned:  {}", flat(pinned)), format!("derived: {}", derived), "if the lock file was not edited by hand, run `writ build --fresh`".to_string()];
-                errors.push(Diag { span: f.name_span, msg: format!("the pinned body of `{}` is not what the search engine derives", f.name), notes }.render(source, path));
+                errors.push(built.sources.render(&Diag { span: f.name_span, msg: format!("the pinned body of `{}` is not what the search engine derives", f.name), notes }));
             }
         }
         if !errors.is_empty() {
-            return Err(BuildError { message: errors.join("\n"), lock: built.lock });
+            return Err(BuildError { message: errors.join("\n"), locks: built.locks });
         }
     }
     Ok(built)
 }
 
-fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Options) -> Result<Built, BuildError> {
-    let original = match lock_text {
-        Some(text) => Lock::parse(text).map_err(|d| BuildError::plain(d.render(text, &format!("{}.lock", path))))?,
-        None => Lock::default(),
-    };
+fn build_once(root: &str, read: Read, opts: &mut Options) -> Result<Built, BuildError> {
+    // Whatever goes wrong before any derivation, the lock files stay as they are.
+    let (mut module, sources) = load(root, read).map_err(BuildError::plain)?;
+    let mut original = Lock::default();
+    for file in &sources.files {
+        let Some(text) = &file.lock else { continue };
+        let lock = Lock::parse(text).map_err(|d| BuildError::plain(d.render(text, &format!("{}.lock", file.path))))?;
+        original.entries.extend(lock.entries);
+    }
     let pinned = Lock { entries: original.entries.iter().filter(|e| !(opts.fresh && search::is_search(&e.engine))).cloned().collect() };
-    // Whatever goes wrong before any derivation, the lock stays as it is.
-    let early = |message: String| BuildError { message, lock: original.clone() };
-    let mut module = parse_module(source).map_err(|d| early(d.render(source, path)))?;
-    let env = check_module(&mut module).map_err(|diags| early(render_all(&diags, source, path)))?;
+    let env = check_module(&mut module).map_err(|diags| BuildError::plain(sources.render_all(&diags)))?;
     let mut program = Program::from_module(&module, &env);
     let refs = references(&module, &env);
-    let order = derivation_order(&module, &refs).map_err(|d| early(d.render(source, path)))?;
+    let order = derivation_order(&module, &refs).map_err(|d| BuildError::plain(sources.render(&d)))?;
 
-    let mut build = Build { path, source, env: &env, module: &module, refs: &refs, opts, report: Report::default() };
+    let mut build =
+        Build { sources: &sources, env: &env, module: &module, refs: &refs, opts, report: Report { files: sources.files.iter().map(|file| file.path.clone()).collect(), ..Report::default() } };
     let mut errors: Vec<String> = Vec::new();
     let mut without_body: BTreeSet<String> = BTreeSet::new();
     let mut entries: BTreeMap<String, Entry> = BTreeMap::new();
@@ -686,7 +729,11 @@ fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Opti
         }
         match verify_fn(&env, &program, f, build.opts.limits) {
             Ok(checked) => {
-                reports.insert(f.name.clone(), FnReport { name: f.name.clone(), origin: Origin::Written, engine: String::new(), body: String::new(), checked, notes: Vec::new(), samples: Vec::new() });
+                let file = module.file_of(f.name_span);
+                reports.insert(
+                    f.name.clone(),
+                    FnReport { name: f.name.clone(), file, origin: Origin::Written, engine: String::new(), body: String::new(), checked, notes: Vec::new(), samples: Vec::new() },
+                );
             }
             Err(failure) => errors.push(build.failure(f.name_span, &failure)),
         }
@@ -702,7 +749,7 @@ fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Opti
                     let why = if checked.all { "no input satisfies".to_string() } else { format!("none of the {} generated inputs satisfies", checked.generated) };
                     build.report.warnings.push(format!("law `{}` was not checked: {} its `requires`", law.name, why));
                 }
-                build.report.laws.push(LawReport { name: law.name.clone(), cases: checked.cases, all: checked.all });
+                build.report.laws.push(LawReport { name: law.name.clone(), file: module.file_of(law.name_span), cases: checked.cases, all: checked.all });
             }
             Err(failure) => errors.push(build.failure(law.name_span, &failure)),
         }
@@ -711,7 +758,7 @@ fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Opti
         // Keep what was verified, and what was pinned for functions not reached.
         let keep = |f: &FnDecl| entries.remove(&f.name).or_else(|| original.get(&f.name).cloned());
         let lock = Lock { entries: module.fns().filter(|f| f.is_derived()).filter_map(keep).collect() };
-        return Err(BuildError { message: errors.join("\n"), lock });
+        return Err(BuildError { message: errors.join("\n"), locks: file_locks(&sources, &module, &lock) });
     }
     let mut report = build.report;
     report.fns = module.fns().filter_map(|f| reports.remove(&f.name)).collect();
@@ -727,7 +774,8 @@ fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Opti
         }
     }
     let lock = Lock { entries: module.fns().filter_map(|f| entries.remove(&f.name)).collect() };
-    Ok(Built { module, env, program, lock, report })
+    let locks = file_locks(&sources, &module, &lock);
+    Ok(Built { module, env, program, lock, locks, report, sources })
 }
 
 /// Runs `main`.
@@ -748,14 +796,19 @@ pub fn eval(built: &Built, source: &str, fuel: u64) -> Result<String, String> {
     it.eval(&expr, &Env::empty()).map(|v| v.literal()).map_err(|fault| format!("error: {}\n", fault))
 }
 
-/// The module as one listing, with every derived body in place.
+/// The root file as one listing, with every derived body in place.
 pub fn show(built: &Built) -> String {
     let mut out = String::new();
-    for decl in &built.module.decls {
-        if !out.is_empty() {
+    let mut after_import = false;
+    for decl in built.module.decls.iter().filter(|decl| built.module.file_of(decl.span()) == 0) {
+        // Imports stand together; everything else stands apart.
+        let import = matches!(decl, Decl::Import(_));
+        if !out.is_empty() && !(import && after_import) {
             out.push('\n');
         }
+        after_import = import;
         match decl {
+            Decl::Import(i) => out.push_str(&format!("{}\n", import_decl(i))),
             Decl::Type(t) => out.push_str(&format!("{}\n", type_decl(t))),
             Decl::Law(l) => {
                 let clauses = law_clauses(l);
@@ -804,6 +857,11 @@ mod tests {
         }
     }
 
+    /// Builds a program of several files held in memory; the first is its root.
+    fn program(files: &[(&str, &str)], opts: &mut Options) -> Result<Built, String> {
+        build_files(files[0].0, &in_memory(files), opts).map_err(|e| e.message)
+    }
+
     fn body(b: &Built, name: &str) -> String {
         b.report.fns.iter().find(|f| f.name == name).unwrap_or_else(|| panic!("no report for `{}`", name)).body.clone()
     }
@@ -849,7 +907,7 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
         assert_eq!(body(&b, "total"), "sum(map(items, line_total))");
         assert_eq!(body(&b, "names"), "join(map(items, item => item.name), \", \")");
         assert_eq!(origin(&b, "main"), Origin::Written);
-        assert_eq!(b.report.laws, vec![LawReport { name: "total_of_one".to_string(), cases: 200, all: false }]);
+        assert_eq!(b.report.laws, vec![LawReport { name: "total_of_one".to_string(), file: 0, cases: 200, all: false }]);
         assert!(b.report.warnings.is_empty(), "{:?}", b.report.warnings);
         // A new body comes with what it does on inputs the spec never mentions.
         let samples = &b.report.fns.iter().find(|f| f.name == "line_total").unwrap().samples;
@@ -1092,6 +1150,71 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
     }
 
     #[test]
+    fn a_program_of_several_files_is_built_as_one() {
+        let clock = "type Time = { hour: Int, minute: Int }\n\
+                     fn minutes_of(t: Time) -> Int\n  intent \"60 for each hour, plus the minutes\"\n  example minutes_of(Time(0, 0)) == 0\n  example minutes_of(Time(1, 30)) == 90\n\
+                     fn time_of(minutes: Int) -> Time requires minutes >= 0 { Time(minutes / 60, minutes % 60) }\n\
+                     law back(m: Int) requires m >= 0 && m < 1440 { minutes_of(time_of(m)) == m }\n";
+        let trip = "import Time, minutes_of, time_of from \"lib/clock.writ\"\n\
+                    fn arrival(departs: Time, takes: Int) -> Time\n  calls minutes_of, time_of\n  requires minutes_of(departs) >= 0 && takes >= 0\n\
+                    \x20 example arrival(Time(8, 25), 400) == Time(15, 5)\n  example arrival(Time(16, 0), 75) == Time(17, 15)\n\
+                    fn main() uses io { print(arrival(Time(8, 25), 400).hour) }\n";
+        let files = [("trip.writ", trip), ("lib/clock.writ", clock)];
+        let b = program(&files, &mut opts()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(b.report.files, ["trip.writ", "lib/clock.writ"]);
+        let declared: Vec<(&str, usize)> = b.report.fns.iter().map(|f| (f.name.as_str(), f.file)).collect();
+        assert_eq!(declared, [("arrival", 0), ("main", 0), ("minutes_of", 1), ("time_of", 1)]);
+        assert_eq!((b.report.laws[0].file, b.report.laws[0].all), (1, true));
+        // The body derived in one file is held to the contracts of the other.
+        assert_eq!(body(&b, "arrival"), "time_of(takes + minutes_of(departs))");
+        let host = ScriptedHost::default();
+        let output = host.output.clone();
+        run_main(&b, Box::new(host)).unwrap();
+        assert_eq!(*output.borrow(), ["15"]);
+        // The listing is of the root file, with what it imports.
+        let listing = show(&b);
+        assert!(listing.starts_with("import Time, minutes_of, time_of from \"lib/clock.writ\"\n\nfn arrival(departs: Time, takes: Int) -> Time\n"), "{listing}");
+        assert!(!listing.contains("fn time_of"), "{listing}");
+
+        // Each file has a lock of its own, with the bodies of the functions it declares,
+        let locks: Vec<(&str, Vec<&str>)> = b.locks.iter().map(|file| (file.path.as_str(), file.lock.entries.iter().map(|e| e.name.as_str()).collect())).collect();
+        assert_eq!(locks, [("trip.writ", vec!["arrival"]), ("lib/clock.writ", vec!["minutes_of"])]);
+        // and it is the same lock whichever program the file is built in.
+        assert_eq!(program(&files[1..], &mut opts()).unwrap().lock, b.locks[1].lock);
+        // With both locks a build derives nothing; without the other file's it does not get far.
+        let (trip_lock, clock_lock) = (b.locks[0].lock.render("trip.writ"), b.locks[1].lock.render("clock.writ"));
+        let pinned = [files[0], files[1], ("trip.writ.lock", trip_lock.as_str()), ("lib/clock.writ.lock", clock_lock.as_str())];
+        let again = program(&pinned, &mut Options { frozen: true, reproduce: true, ..opts() }).unwrap();
+        assert!(again.report.fns.iter().all(|f| f.origin != Origin::Derived));
+        assert!(again.locks.iter().zip(&b.locks).all(|(now, before)| now.lock.render("") == before.lock.render("") && now.before.is_some()));
+        let err = program(&pinned[..3], &mut Options { frozen: true, ..opts() }).err().unwrap();
+        assert!(err.contains("error: `minutes_of` has no body in the lock file\n  --> lib/clock.writ:2:4\n"), "{err}");
+        assert!(!err.contains("arrival"), "{err}");
+        // A change in a file reaches the pins of the files that import from it.
+        let changed = [("trip.writ", trip), ("lib/clock.writ", &clock.replace("minutes % 60)", "minutes % 60 + 0)")), pinned[2], pinned[3]];
+        let rebuilt = program(&changed, &mut opts()).unwrap();
+        let arrival = rebuilt.report.fns.iter().find(|f| f.name == "arrival").unwrap();
+        assert_eq!((arrival.origin, arrival.notes.as_slice()), (Origin::Derived, &["the spec changed".to_string()][..]));
+    }
+
+    #[test]
+    fn a_law_in_another_file_is_a_check_and_not_part_of_the_spec() {
+        let double = "fn double(x: Int) -> Int example double(2) == 4\n";
+        let law = "law doubles(x: Int) { double(x) == x + x }\n";
+        // In the file of the function, the law settles what the example leaves open.
+        let b = program(&[("lib.writ", &format!("{double}{law}"))], &mut opts()).unwrap();
+        assert_eq!(body(&b, "double"), "x + x");
+        // From another file it cannot: the function would mean one thing in this program and another elsewhere.
+        let app = format!("import double from \"lib.writ\"\n{law}");
+        let err = program(&[("app.writ", &app), ("lib.writ", double)], &mut opts()).err().unwrap();
+        assert!(err.contains("error: the spec of `double` does not pin down its behaviour\n  --> lib.writ:1:4\n"), "{err}");
+        // It is still checked, and reported where it stands.
+        let squares = "fn double(x: Int) -> Int example double(2) == 4 example double(3) == 9\n";
+        let err = program(&[("app.writ", &app), ("lib.writ", squares)], &mut opts()).err().unwrap();
+        assert!(err.contains("error: law `doubles` does not hold\n  --> app.writ:2:5\n"), "{err}");
+    }
+
+    #[test]
     fn the_lock_is_not_trusted() {
         let lock = built(SHOP, None, &mut opts()).lock.render("test.writ");
         // A body that breaks the spec is caught even though its fingerprint matches.
@@ -1278,11 +1401,11 @@ fn digit_sum(n: Int) -> Int
         let failed = build("test.writ", source, Some(first), &mut Options { budget: Budget { evals: 3_000, ..Budget::default() }, ..opts() }).err().unwrap();
         assert!(failed.message.contains("cannot derive a body for `hard`"), "{}", failed.message);
         // `double` was derived and verified; `triple` was never reached, so its pin survives.
-        let kept: Vec<(&str, &str)> = failed.lock.entries.iter().map(|e| (e.name.as_str(), e.engine.as_str())).collect();
+        let kept: Vec<(&str, &str)> = failed.locks[0].lock.entries.iter().map(|e| (e.name.as_str(), e.engine.as_str())).collect();
         assert_eq!(kept, [("double", "search/2"), ("triple", "llm:m")]);
         // A source that does not even parse leaves the lock alone.
         let failed = build("test.writ", "fn (", Some(first), &mut opts()).err().unwrap();
-        assert_eq!(failed.lock.entries.len(), 2);
+        assert!(failed.locks.is_empty());
     }
 
     #[test]

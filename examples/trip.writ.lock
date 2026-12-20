@@ -1,0 +1,8 @@
+// Lock file for trip.writ. Written by `writ build`; do not edit.
+// Each body below was derived by the compiler and is re-verified on every build.
+writ_lock 1
+
+derived arrival by "search/2" spec "51979bec1e6d89ad9b63" ask "2bcff5dc134edcbd741f"
+{
+  time_of(takes + minutes_of(departs))
+}

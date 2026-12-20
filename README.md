@@ -197,6 +197,80 @@ results. As a gate in CI:
 $ writ diff --git main shop.writ --fail-on capability,weaker
 ```
 
+## Programs of several files
+
+A file says what it takes from another file, by name, and can use nothing
+else of it. [`examples/trip.writ`](examples/trip.writ) begins:
+
+```writ
+import Time, minutes_of, time_of, clock from "clock.writ"
+
+fn arrival(departs: Time, takes: Int) -> Time
+  calls minutes_of, time_of
+  requires minutes_of(departs) >= 0 && takes >= 0
+  intent "When a trip arrives: its departure, plus the time it takes."
+  example arrival(Time(8, 25), 400) == Time(15, 5)
+  example arrival(Time(16, 0), 75) == Time(17, 15)
+```
+
+Building the file builds the program, which is this file and every file it
+imports from:
+
+```console
+$ writ build examples/trip.writ
+examples/trip.writ
+  derived  arrival           search/2  time_of(takes + minutes_of(departs))
+                             so arrival(Time(hour: 0, minute: 0), 0) is Time(hour: 0, minute: 0)
+                             so arrival(Time(hour: 0, minute: 0), 74) is Time(hour: 1, minute: 14)
+  written  main
+examples/clock.writ
+  derived  minutes_of        search/2  t.minute + t.hour * 60
+                             so minutes_of(Time(hour: -3, minute: -1)) is -181
+                             so minutes_of(Time(hour: 3, minute: 0)) is 180
+  written  time_of
+  written  clock
+  law      minutes_and_back  holds on all 1,440 inputs
+ok: 5 functions (2 derived), 1 law; checked 8 examples and 1,970 generated inputs (all there are for 1 law); search tried 2,280 candidates
+wrote examples/trip.writ.lock
+wrote examples/clock.writ.lock
+```
+
+- **The import line is the interface.** A name that is not on it is an error
+  where it is used, and a name on it that nothing uses is an error too. A new
+  dependency between files is a changed line in a review.
+- **Contracts hold across files.** `time_of` in `clock.writ` requires
+  `minutes >= 0`. The body derived for `arrival` calls it, so `arrival` has
+  to rule out the inputs that would break that, and its `requires` does.
+- **Each file has its own lock file,** with the bodies of the functions it
+  declares. It is the same lock whichever program the file is built in:
+  `writ check examples/clock.writ` passes on its own with the lock that
+  building `trip.writ` wrote.
+- **`writ diff` compares programs.** Make `time_of` in `clock.writ` wrap
+  around at 24 hours, and the diff of `trip.writ` against the last commit
+  reports the function that was edited and the one that stands on it:
+
+```console
+$ writ diff --git HEAD examples/trip.writ
+examples/trip.writ at HEAD → examples/trip.writ
+
+  ~ behaviour     time_of, arrival now behave differently on some inputs
+
+changed   fn time_of(minutes: Int) -> Time
+    body:
+      - Time(minutes / 60, minutes % 60)
+      + Time(minutes / 60 % 24, minutes % 60)
+    behaviour: differs on 5 of 50 generated inputs
+        time_of(772920): Time(hour: 12882, minute: 0) → Time(hour: 18, minute: 0)
+        time_of(576951): Time(hour: 9615, minute: 51) → Time(hour: 15, minute: 51)
+
+affected  fn arrival(departs: Time, takes: Int) -> Time    (source unchanged)
+    behaviour: differs on 15 of 84 generated inputs, through time_of
+        arrival(Time(hour: 75, minute: 0), 3): Time(hour: 75, minute: 3) → Time(hour: 3, minute: 3)
+        arrival(Time(hour: 16, minute: 0), 723): Time(hour: 28, minute: 3) → Time(hour: 4, minute: 3)
+
+unchanged: 3 functions, 1 type, 1 law
+```
+
 ## The AI in the compiler
 
 Two engines derive bodies. Both hand their result to the same type checker and
@@ -243,9 +317,10 @@ Nobody had to spot that in review.
   engine arrives at exactly the bodies the lock holds. CI does that for every
   example on Linux, Windows and macOS.
 - **A body is derived again only when its spec changes.** The spec is hashed
-  from the function's signature, intent and checks, the laws that mention it,
-  the types involved, and the source of every function those checks can
-  reach. Comments and layout do not count.
+  from the function's signature, intent and checks, the laws in its file
+  that mention it, the types involved, and the source of every function
+  those checks can reach, in whichever file. Comments and layout do not
+  count.
 - **`writ check` never derives.** In CI a missing or stale lock entry is an
   error, not a reason to call a model.
 
@@ -275,7 +350,7 @@ writ prompt <file> <fn>       print what the model engine would be asked for <fn
 ```
 
 Commit `shop.writ.lock` next to `shop.writ`, the way you commit
-`Cargo.lock`.
+`Cargo.lock`. A program of several files has a lock file next to each file.
 
 ## Using a model
 
@@ -309,8 +384,8 @@ Writ 0.1 is a working prototype: a complete front end, a type and effect
 checker, an interpreter, two derivation engines, verification, lock files and
 the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
 
-- Programs are single files. There are no imports, no user-defined generics
-  and no type invariants yet.
+- There are no user-defined generics and no type invariants yet. The files
+  of a program share one set of names: there are no namespaces.
 - It is interpreted. There is no native or JavaScript back end.
 - Verification is testing, except where a function or a law has at most
   10,000 possible inputs (enums, Bools, numbers that `requires` confines to
@@ -333,6 +408,7 @@ the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
 | [`examples/shop.writ`](examples/shop.writ), [`shop_v2.writ`](examples/shop_v2.writ) | The module used above, before and after a change. |
 | [`examples/shapes.writ`](examples/shapes.writ) | Enums, floats, and contracts that callers have to respect. |
 | [`examples/recursion.writ`](examples/recursion.writ) | Factorial, Fibonacci and two tree functions: bodies that call themselves, found by search. |
+| [`examples/trip.writ`](examples/trip.writ), [`clock.writ`](examples/clock.writ) | A program of two files: imports, and a lock file for each. |
 | [`examples/text.writ`](examples/text.writ), [`gcd.writ`](examples/gcd.writ) | Bodies a model derived, pinned in their lock files. |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | The reasoning, the pipeline, the two engines, and what you have to trust. |
 | [`docs/LANGUAGE.md`](docs/LANGUAGE.md) | The language reference. |

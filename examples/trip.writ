@@ -1,0 +1,23 @@
+// A program in two files.
+//
+//     writ run examples/trip.writ
+//
+// The first line says what this file takes from the other, and nothing else
+// of clock.writ can be used here. Building this file builds both: the
+// compiler checks clock.writ against its own lock file, and holds the body it
+// derives here to the contracts over there. `time_of` requires a time that
+// is not negative, so `arrival` has to rule such inputs out itself.
+
+import Time, minutes_of, time_of, clock from "clock.writ"
+
+fn arrival(departs: Time, takes: Int) -> Time
+  calls minutes_of, time_of
+  requires minutes_of(departs) >= 0 && takes >= 0
+  intent "When a trip arrives: its departure, plus the time it takes."
+  example arrival(Time(8, 25), 400) == Time(15, 5)
+  example arrival(Time(16, 0), 75) == Time(17, 15)
+
+fn main() uses io {
+  let departs = Time(8, 25)
+  print("Oslo " + clock(departs) + " -> Bergen " + clock(arrival(departs, 400)))
+}

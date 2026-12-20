@@ -63,10 +63,14 @@ pub fn type_def_text(env: &ModuleEnv, name: &str) -> String {
     }
 }
 
-/// The laws that mention a function. They are checks on it like its own
-/// clauses: a body derived for the function must make them hold.
+/// The laws that mention a function, in the file that declares it. They are
+/// checks on it like its own clauses: a body derived for the function must
+/// make them hold. A law in another file is checked there, and is no part of
+/// this function's spec: the spec is the same whichever program the file is
+/// built in.
 pub fn laws_about<'a>(module: &'a Module, name: &str) -> Vec<&'a LawDecl> {
-    module.laws().filter(|law| law.references().iter().any(|n| n == name)).collect()
+    let home = module.find_fn(name).map(|f| module.file_of(f.name_span));
+    module.laws().filter(|law| Some(module.file_of(law.name_span)) == home && law.references().iter().any(|n| n == name)).collect()
 }
 
 /// A law on one line, with every type alias expanded.
@@ -225,6 +229,22 @@ fn total(items: List<Item>) -> Money
         assert_ne!(a.spec, b.spec);
         assert!(b.spec_text.contains("\nlaw never_negative(items: List<Item>) { total(items) >= 0 || length(items) > 0 }\ngiven "), "{}", b.spec_text);
         assert_eq!(spec(BASE, "line").spec, spec(&with_law, "line").spec);
+    }
+
+    #[test]
+    fn a_law_is_a_check_on_the_functions_of_its_own_file() {
+        let spec_in = |files: &[(&str, &str)]| {
+            let (mut module, _) = crate::load::load(files[0].0, &crate::load::in_memory(files)).unwrap();
+            let env = check_module(&mut module).unwrap();
+            spec_of(&env, &module, module.find_fn("f").unwrap())
+        };
+        let lib = "fn f(x: Int) -> Int example f(1) == 1\nlaw here(x: Int) { f(x) == x }\n";
+        let app = "import f from \"lib.writ\"\nlaw there(x: Int) { f(x) + 0 == x }\n";
+        let (alone, imported) = (spec_in(&[("lib.writ", lib)]), spec_in(&[("app.writ", app), ("lib.writ", lib)]));
+        assert!(alone.spec_text.contains("\nlaw here(x: Int) { f(x) == x }"), "{}", alone.spec_text);
+        // The spec of a function is the same in every program its file is part of:
+        // that is what lets the file keep one lock.
+        assert_eq!(alone, imported);
     }
 
     #[test]

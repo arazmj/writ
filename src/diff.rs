@@ -1,4 +1,4 @@
-//! Semantic diff: what changed in meaning between two versions of a module.
+//! Semantic diff: what changed in meaning between two versions of a program.
 //!
 //! A textual diff shows which lines changed. This shows what a reviewer needs
 //! to decide on: which promises were added or dropped, which capabilities
@@ -8,9 +8,10 @@
 
 use crate::ast::*;
 use crate::check::ModuleEnv;
-use crate::driver::{build, references, Built, Options};
+use crate::driver::{build_files, references, Built, Options};
 use crate::gen::{generate_cases, Pool};
 use crate::interp::Interp;
+use crate::load::Read;
 use crate::printer::{body_pretty, fn_clauses, law_flat, text_literal};
 use crate::spec::{signature_text, type_def_text};
 use crate::types::Type;
@@ -19,10 +20,12 @@ use crate::verify::inputs;
 use crate::verify::{call_text, Limits};
 use std::collections::BTreeSet;
 
+/// One version of a program: its root file, and where its files are read from.
 pub struct Side<'a> {
+    /// What the report calls this version.
     pub label: &'a str,
-    pub source: &'a str,
-    pub lock: Option<&'a str>,
+    pub root: &'a str,
+    pub read: Read<'a>,
 }
 
 /// What a reviewer should look at first.
@@ -218,11 +221,11 @@ fn compare_behaviour(old: &Built, new: &Built, old_f: &FnDecl, new_f: &FnDecl, c
     Behaviour::Differs { total, differing, witnesses, narrowed, widened, all }
 }
 
-/// Compares two versions of a module.
+/// Compares two versions of a program, every file of it.
 pub fn diff(old: Side, new: Side, limits: Limits) -> Result<DiffReport, String> {
     let options = || Options { limits, ..Options::default() };
-    let old_built = build(old.label, old.source, old.lock, &mut options()).map_err(|e| format!("{} does not build, so there is nothing to compare against:\n\n{}", old.label, e.message))?;
-    let new_built = build(new.label, new.source, new.lock, &mut options()).map_err(|e| format!("{} does not build:\n\n{}", new.label, e.message))?;
+    let old_built = build_files(old.root, old.read, &mut options()).map_err(|e| format!("{} does not build, so there is nothing to compare against:\n\n{}", old.label, e.message))?;
+    let new_built = build_files(new.root, new.read, &mut options()).map_err(|e| format!("{} does not build:\n\n{}", new.label, e.message))?;
     let (o, n) = (&old_built, &new_built);
     let mut risks = Risks::default();
     let mut sections: Vec<String> = Vec::new();
@@ -463,6 +466,7 @@ fn behaviour_lines(total: usize, differing: usize, witnesses: &[String], narrowe
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::load::in_memory;
 
     const V1: &str = r#"
 type Item = { name: Text, price: Int, qty: Int }
@@ -485,9 +489,14 @@ fn main() uses io { print(report([Item("pen", 300, 2)])) }
 law empty_is_free(x: Int) { total([]) == 0 }
 "#;
 
+    /// Compares two programs given as files held in memory; the first file of each is its root.
+    fn compare(old: &[(&str, &str)], new: &[(&str, &str)]) -> Result<DiffReport, String> {
+        let (before, after) = (in_memory(old), in_memory(new));
+        diff(Side { label: "before", root: old[0].0, read: &before }, Side { label: "after", root: new[0].0, read: &after }, Limits::default())
+    }
+
     fn run(old: &str, new: &str) -> DiffReport {
-        let (old, new) = (Side { label: "before", source: old, lock: None }, Side { label: "after", source: new, lock: None });
-        diff(old, new, Limits::default()).unwrap_or_else(|e| panic!("{}", e))
+        compare(&[("before", old)], &[("after", new)]).unwrap_or_else(|e| panic!("{}", e))
     }
 
     #[test]
@@ -586,6 +595,21 @@ law empty_is_free(x: Int) { total([]) == 0 }
     }
 
     #[test]
+    fn a_change_in_one_file_shows_in_the_files_that_import_from_it() {
+        let lib = "fn half(x: Int) -> Int { x / 2 }\n";
+        let app = "import half from \"lib.writ\"\nfn quarter(x: Int) -> Int { half(half(x)) }\n";
+        let rounding_up = lib.replace("x / 2", "(x + 1) / 2");
+        let report = compare(&[("app.writ", app), ("lib.writ", lib)], &[("app.writ", app), ("lib.writ", &rounding_up)]).unwrap();
+        assert_eq!(report.risks.behaviour, ["half", "quarter"], "{}", report.text);
+        assert!(report.text.contains("changed   fn half(x: Int) -> Int\n    body:\n      - x / 2\n      + (x + 1) / 2\n"), "{}", report.text);
+        assert!(report.text.contains("affected  fn quarter(x: Int) -> Int    (source unchanged)\n    behaviour: differs on "), "{}", report.text);
+        assert!(report.text.contains(", through half\n"), "{}", report.text);
+        // Moving a function to another file changes nothing it means.
+        let moved = compare(&[("app.writ", app), ("lib.writ", lib)], &[("all.writ", "fn half(x: Int) -> Int { x / 2 }\nfn quarter(x: Int) -> Int { half(half(x)) }\n")]).unwrap();
+        assert!(!moved.changed, "{}", moved.text);
+    }
+
+    #[test]
     fn few_inputs_are_compared_one_by_one() {
         let old = "fn tier(p: Int) -> Text requires p >= 0 && p <= 100 { if p >= 50 { \"high\" } else { \"low\" } }";
         // Written differently, the same on every input: that is a proof, not a sample.
@@ -619,8 +643,7 @@ law empty_is_free(x: Int) { total([]) == 0 }
     #[test]
     fn a_version_that_does_not_build_is_reported_as_such() {
         let broken = format!("{}\nfn same(x: Int) -> Int example same(1) == 2 {{ x }}\n", V1);
-        let (old, new) = (Side { label: "before", source: V1, lock: None }, Side { label: "after", source: &broken, lock: None });
-        let err = diff(old, new, Limits::default()).err().unwrap();
+        let err = compare(&[("before", V1)], &[("after", &broken)]).err().unwrap();
         assert!(err.starts_with("after does not build:"), "{err}");
     }
 }
