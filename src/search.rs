@@ -163,7 +163,8 @@ impl Hof {
 struct Universe {
     float: bool,
     text: bool,
-    named: Vec<String>,
+    /// The declared types the function works on, with their type arguments.
+    named: Vec<Type>,
     /// Types that appear in the signature are allowed whatever their shape.
     given: Vec<Type>,
 }
@@ -177,7 +178,7 @@ impl Universe {
             Type::Int | Type::Bool => true,
             Type::Float => self.float,
             Type::Text => self.text,
-            Type::Named(name) => self.named.contains(name),
+            Type::Named(..) => self.named.contains(t),
             Type::App(Con::List | Con::Option, args) => t.depth() <= 2 && self.allows(&args[0]),
             _ => false,
         }
@@ -288,7 +289,7 @@ fn guess(env: &ModuleEnv, prog: &Program, name: &str, ret: &Type, call: &[Value]
     match ret {
         // Large enough not to pass for 0, 1 or any number a spec is likely to name.
         Type::Int => Some(Value::Int(1000 + (seed % 8999) as i64)),
-        _ => Gen::new(env, prog, seed, &Pool::default()).value(ret, 6),
+        _ => Gen::new(env, prog, seed, &Pool::default()).value(&ret.grounded(), 6),
     }
 }
 
@@ -320,6 +321,7 @@ fn match_type(pattern: &Type, concrete: &Type, binds: &mut [Option<Type>]) -> bo
             }
         },
         (Type::App(c1, a1), Type::App(c2, a2)) => c1 == c2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(p, c)| match_type(p, c, binds)),
+        (Type::Named(n1, a1), Type::Named(n2, a2)) => n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(p, c)| match_type(p, c, binds)),
         _ => pattern == concrete,
     }
 }
@@ -328,6 +330,7 @@ fn bound(t: &Type, binds: &[Option<Type>]) -> Type {
     match t {
         Type::Gen(i) => binds[*i as usize].clone().unwrap_or_else(|| t.clone()),
         Type::App(con, args) => Type::App(*con, args.iter().map(|a| bound(a, binds)).collect()),
+        Type::Named(name, args) => Type::Named(name.clone(), args.iter().map(|a| bound(a, binds)).collect()),
         _ => t.clone(),
     }
 }
@@ -942,7 +945,7 @@ fn collect_types(t: &Type, out: &mut Vec<Type>) {
     if !out.contains(t) {
         out.push(t.clone());
     }
-    if let Type::App(_, args) = t {
+    if let Type::App(_, args) | Type::Named(_, args) = t {
         args.iter().for_each(|a| collect_types(a, out));
     }
 }
@@ -1054,15 +1057,16 @@ impl Setup {
         let mut given = Vec::new();
         let mut roots: Vec<Type> = sig.params.iter().map(|(_, t)| t.clone()).collect();
         roots.push(sig.ret.clone());
-        for h in &helpers {
+        // What a helper with type parameters works on is decided where it is used.
+        for h in helpers.iter().filter(|h| h.generics.is_empty()) {
             roots.extend(h.params.iter().map(|(_, t)| t.clone()));
             roots.push(h.ret.clone());
         }
         roots.iter().for_each(|t| collect_types(t, &mut given));
-        let named: Vec<String> = env.reachable_types(&roots).into_iter().collect();
-        for name in &named {
-            for ctor in env.ctors_of(&Type::Named(name.clone())) {
-                ctor.fields.iter().for_each(|(_, t)| collect_types(t, &mut given));
+        let named: Vec<Type> = env.reachable(&roots).into_iter().collect();
+        for ty in &named {
+            for ctor in env.ctors_of(ty) {
+                env.ctor_fields(ctor, ty).iter().for_each(|(_, t)| collect_types(t, &mut given));
             }
         }
         given.retain(|t| !matches!(t, Type::Fn(..) | Type::Unit));
@@ -1081,9 +1085,10 @@ impl Setup {
             Some(known) => known.3 = known.3.min(cost),
             None => leaves.extend(value_expr(&v).map(|expr| (ty, v, expr, cost))),
         };
-        // A function whose examples all give the same answer may simply be that answer.
+        // A function whose examples all give the same answer may simply be that
+        // answer, unless its result is of a type parameter: a constant is of one type.
         let outputs: Vec<&Value> = worlds.iter().filter_map(|w| w.expected.as_ref()).collect();
-        if let (true, Some(first)) = (constant_answer, outputs.first()) {
+        if let (true, Some(first)) = (constant_answer && sig.ret == sig.ret.grounded(), outputs.first()) {
             if outputs.iter().all(|o| o == first) && !matches!(first, Value::Func(_) | Value::Dict(_)) {
                 leaf(sig.ret.clone(), (*first).clone(), CONST_COST);
             }
@@ -1122,8 +1127,7 @@ impl Setup {
             }
         }
         // Enum cases without fields are constants too.
-        for name in env.reachable_types(std::slice::from_ref(&sig.ret)) {
-            let ty = Type::Named(name);
+        for ty in env.reachable(std::slice::from_ref(&sig.ret)) {
             for ctor in env.ctors_of(&ty) {
                 if let (true, false, Some(info)) = (ctor.fields.is_empty(), ctor.is_record, prog.ctors.get(&ctor.name)) {
                     leaf(ty.clone(), Value::data(info.clone(), Vec::new()), COMMON_CONST_COST);
@@ -1137,13 +1141,15 @@ impl Setup {
         let mut comps: Vec<Comp> = Vec::new();
         let plain = |op: Op, params: Vec<Type>, ret: Type, cost: u32| Comp { op, params, ret, generics: 0, commutative: false, cost };
         for h in &helpers {
-            if h.params.iter().all(|(_, t)| !t.contains_fn()) && !h.ret.contains_fn() && h.ret != Type::Unit {
-                comps.push(plain(Op::User(h.name.clone()), h.params.iter().map(|(_, t)| t.clone()).collect(), h.ret.clone(), 1));
+            // The type parameters of a helper are for the search to fill in, like those of a built-in.
+            let open: Vec<(String, Type)> = h.generics.iter().enumerate().map(|(i, g)| (g.clone(), Type::Gen(i as u8))).collect();
+            let (params, ret): (Vec<Type>, Type) = (h.params.iter().map(|(_, t)| t.instantiate(&open)).collect(), h.ret.instantiate(&open));
+            if params.iter().all(|t| !t.contains_fn()) && !ret.contains_fn() && ret != Type::Unit {
+                comps.push(Comp { op: Op::User(h.name.clone()), params, ret, generics: open.len(), commutative: false, cost: 1 });
             }
         }
-        for name in &universe.named {
-            let ty = Type::Named(name.clone());
-            for (field, ft) in env.fields_of(&ty) {
+        for ty in &universe.named {
+            for (field, ft) in env.fields_of(ty) {
                 comps.push(plain(Op::Field(field), vec![ty.clone()], ft, 1));
             }
         }
@@ -1161,15 +1167,19 @@ impl Setup {
             let op = Op::Builtin(builtins::index(name).expect("library entries are built-ins"));
             add_comp(&mut comps, &universe, op, sig, *commutative, priced(*cost, cues));
         }
+        // All a body can do with two values of a type parameter is ask whether they are equal.
+        for generic in &sig.generics {
+            let ty = Type::Param(generic.clone());
+            comps.push(Comp { op: Op::Binary(BinOp::Eq), params: vec![ty.clone(), ty], ret: Type::Bool, generics: 0, commutative: true, cost: 2 });
+        }
         // Ways to build the result.
         if ret_types.iter().any(|t| matches!(t, Type::App(Con::Option, _))) {
             comps.push(Comp { op: Op::Ctor("Some".to_string(), false), params: vec![Type::Gen(0)], ret: Type::option(Type::Gen(0)), generics: 1, commutative: false, cost: 2 });
         }
-        for name in env.reachable_types(std::slice::from_ref(&sig.ret)) {
-            let ty = Type::Named(name);
+        for ty in env.reachable(std::slice::from_ref(&sig.ret)) {
             for ctor in env.ctors_of(&ty) {
                 if !ctor.fields.is_empty() {
-                    comps.push(plain(Op::Ctor(ctor.name.clone(), ctor.is_record), ctor.fields.iter().map(|(_, t)| t.clone()).collect(), ty.clone(), 2));
+                    comps.push(plain(Op::Ctor(ctor.name.clone(), ctor.is_record), env.ctor_fields(ctor, &ty).into_iter().map(|(_, t)| t).collect(), ty.clone(), 2));
                 }
             }
             for (field, ft) in env.fields_of(&ty) {
@@ -1181,8 +1191,8 @@ impl Setup {
             hof_costs[h] = priced(3, hof.cues());
         }
         let mut named_fields: Vec<String> = Vec::new();
-        for name in &universe.named {
-            for (field, _) in env.fields_of(&Type::Named(name.clone())) {
+        for ty in &universe.named {
+            for (field, _) in env.fields_of(ty) {
                 let mentioned = field.len() >= 3 && words.iter().any(|w| *w == field || w.strip_suffix('s') == Some(field.as_str()));
                 if mentioned && !named_fields.contains(&field) {
                     named_fields.push(field);

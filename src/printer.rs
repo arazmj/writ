@@ -413,7 +413,15 @@ pub fn type_decl(t: &TypeDecl) -> String {
         }
         TypeBody::Alias(ty) => type_expr(ty),
     };
-    format!("type {} = {}", t.name, body)
+    format!("type {}{} = {}", t.name, type_params(&t.params), body)
+}
+
+/// `<T, U>`, or nothing where there are no type parameters.
+fn type_params(params: &[(String, crate::diag::Span)]) -> String {
+    match params {
+        [] => String::new(),
+        _ => format!("<{}>", params.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ")),
+    }
 }
 
 fn params(params: &[Param]) -> String {
@@ -421,9 +429,10 @@ fn params(params: &[Param]) -> String {
 }
 
 pub fn fn_signature(f: &FnDecl) -> String {
+    let head = format!("fn {}{}({})", f.name, type_params(&f.generics), params(&f.params));
     match &f.ret {
-        Some(ret) => format!("fn {}({}) -> {}", f.name, params(&f.params), type_expr(ret)),
-        None => format!("fn {}({})", f.name, params(&f.params)),
+        Some(ret) => format!("{} -> {}", head, type_expr(ret)),
+        None => head,
     }
 }
 

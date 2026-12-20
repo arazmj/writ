@@ -1233,6 +1233,21 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
     }
 
     #[test]
+    fn generic_types_and_functions_are_imported_like_any_other() {
+        let lib = "type Box<T> = { value: T }\nfn wrap<T>(x: T) -> Box<T> { Box(x) }\nfn unbox<T>(b: Box<T>) -> T example unbox(Box(1)) == 1 example unbox(Box(\"a\")) == \"a\"\n";
+        let app = "import Box, wrap, unbox from \"box.writ\"\n\
+                   fn twice<T>(x: T) -> Box<Box<T>> calls wrap example twice(1) == Box(Box(1)) example twice(true) == Box(Box(true))\n\
+                   fn back(x: Text) -> Text { unbox(unbox(twice(x))) }\nlaw there_and_back(x: Text) { back(x) == x }\n";
+        let b = program(&[("app.writ", app), ("box.writ", lib)], &mut opts()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!((body(&b, "twice").as_str(), body(&b, "unbox").as_str()), ("wrap(wrap(x))", "b.value"));
+        assert_eq!(eval(&b, "back(\"round trip\")", 100_000).unwrap(), "\"round trip\"");
+        // A type parameter cannot take the name of a type, in whichever file of the program the type is declared.
+        let clash = "import wrap from \"box.writ\"\nfn pack<Box>(x: Box) -> Int { 1 }\nfn one() -> Int { wrap(1).value }\n";
+        let err = program(&[("app.writ", clash), ("box.writ", lib)], &mut opts()).err().unwrap();
+        assert!(err.contains("error: `Box` is a type, so a type parameter needs another name\n  --> app.writ:2:9\n"), "{err}");
+    }
+
+    #[test]
     fn a_law_in_another_file_is_a_check_and_not_part_of_the_spec() {
         let double = "fn double(x: Int) -> Int example double(2) == 4\n";
         let law = "law doubles(x: Int) { double(x) == x + x }\n";
@@ -1402,6 +1417,63 @@ fn evens(xs: List<Int>) -> List<Int> intent "Only the even numbers." example eve
         assert_eq!(body(&b, "magnitude"), "abs(n)");
         assert_eq!(body(&b, "fee"), "if amount <= 100 { 0 } else { 5 }");
         assert_eq!(body(&b, "evens"), "filter(xs, x => x % 2 == 0)");
+    }
+
+    #[test]
+    fn bodies_are_derived_for_generic_functions() {
+        let source = r#"
+type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)
+type Box<T> = { value: T }
+fn first_or<T>(xs: List<T>, default: T) -> T
+  example first_or([4, 5], 0) == 4
+  example first_or([], 7) == 7
+  example first_or(["a"], "z") == "a"
+fn count_of<T>(xs: List<T>, x: T) -> Int
+  intent "How many elements of the list equal x."
+  example count_of([1, 2, 1], 1) == 2
+  example count_of(["a"], "b") == 0
+fn wrap<T>(x: T) -> Box<T> { Box(x) }
+fn twice<T>(x: T) -> Box<Box<T>> calls wrap example twice(1) == Box(Box(1)) example twice("a") == Box(Box("a"))
+fn label(b: Box<Int>) -> Text example label(Box(3)) == "3" example label(Box(12)) == "12"
+fn mirror<T>(t: Tree<T>) -> Tree<T>
+  example mirror(Leaf) == Leaf
+  example mirror(Node(Leaf, 1, Leaf)) == Node(Leaf, 1, Leaf)
+  example mirror(Node(Node(Leaf, 1, Leaf), 2, Leaf)) == Node(Leaf, 2, Node(Leaf, 1, Leaf))
+  example mirror(Node(Node(Node(Leaf, 1, Leaf), 2, Leaf), 3, Leaf)) == Node(Leaf, 3, Node(Leaf, 2, Node(Leaf, 1, Leaf)))
+fn flat<T>(t: Tree<T>) -> List<T>
+  example flat(Leaf) == []
+  example flat(Node(Leaf, 1, Leaf)) == [1]
+  example flat(Node(Node(Leaf, 1, Leaf), 2, Leaf)) == [1, 2]
+  example flat(Node(Node(Leaf, 1, Leaf), 2, Node(Leaf, 3, Leaf))) == [1, 2, 3]
+  example flat(Node(Leaf, 3, Leaf)) == [3]
+law mirrored(t: Tree<Int>) { flat(mirror(t)) == reverse(flat(t)) }
+"#;
+        let b = built(source, None, &mut opts());
+        // All a body can do with a value of type `T` is hand it on and compare it,
+        // which leaves the search little room to go wrong.
+        assert_eq!(body(&b, "first_or"), "unwrap_or(first(xs), default)");
+        assert_eq!(body(&b, "count_of"), "count(xs, y => y == x)");
+        // A helper with a type parameter is used at whatever type fits, and a field has the type its record's argument gives it.
+        assert_eq!(body(&b, "twice"), "wrap(wrap(x))");
+        assert_eq!(body(&b, "label"), "to_text(b.value)");
+        assert_eq!(body(&b, "mirror"), "match t { Leaf => t, Node(left, value, right) => Node(mirror(right), value, mirror(left)) }");
+        assert_eq!(body(&b, "flat"), "match t { Leaf => [], Node(left, value, right) => append(flat(left), value) + flat(right) }");
+        assert!(b.report.warnings.is_empty(), "{:?}", b.report.warnings);
+        // What a new body does is shown at Int, which is what generic code is tested at.
+        assert_eq!(b.report.fns.iter().find(|f| f.name == "count_of").unwrap().samples, ["count_of([], 0) is 0", "count_of([0], 0) is 1"]);
+        let lock = b.lock.render("test.writ");
+        let again = built(source, Some(&lock), &mut Options { frozen: true, reproduce: true, ..opts() });
+        assert_eq!(again.lock.render("test.writ"), lock);
+
+        // A body that would do for the examples but treats a `T` as a number does not check, whoever wrote it.
+        let last_or = "fn last_or<T>(xs: List<T>, default: T) -> T example last_or([1, 2], 0) == 2 example last_or([], 5) == 5";
+        let replies = ["```writ\nif is_empty(xs) { default } else { xs[length(xs) - 1] + 0 }\n```", "```writ\nunwrap_or(last(xs), default)\n```"];
+        let oracle = ScriptedOracle { replies: replies.iter().map(|r| r.to_string()).collect(), ..Default::default() };
+        let asked = oracle.asked.clone();
+        let b = built(last_or, None, &mut Options { budget: Budget { evals: 5, ..Budget::default() }, llm: Some(Box::new(oracle)), ..opts() });
+        assert_eq!(body(&b, "last_or"), "unwrap_or(last(xs), default)");
+        assert!(asked.borrow()[0].contains("Write the body of:\n\nfn last_or<T>(xs: List<T>, default: T) -> T\n"), "{}", asked.borrow()[0]);
+        assert!(asked.borrow()[1].contains("`+` adds numbers and joins texts or lists, but this is `T`"), "{}", asked.borrow()[1]);
     }
 
     #[test]

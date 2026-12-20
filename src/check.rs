@@ -21,8 +21,8 @@ pub struct CtorSig {
     pub fields: Vec<(String, Type)>,
     pub result: Type,
     pub is_record: bool,
-    /// Number of type parameters; non-zero only for `Some`, `Ok`, `Pair`, ….
-    pub generics: u8,
+    /// The type parameters of its type, which its fields and its result mention.
+    pub params: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -37,11 +37,20 @@ pub enum TypeDef {
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub name: String,
+    /// Its type parameters, which the types of its parameters and result mention.
+    pub generics: Vec<String>,
     pub params: Vec<(String, Type)>,
     pub ret: Type,
     pub effects: Vec<String>,
     pub derived: bool,
     pub calls: Vec<String>,
+}
+
+impl FnSig {
+    /// The parameters as generic code is tested: every type parameter is an Int.
+    pub fn grounded(&self) -> Vec<(String, Type)> {
+        self.params.iter().map(|(name, ty)| (name.clone(), ty.grounded())).collect()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -54,6 +63,8 @@ pub struct LawSig {
 #[derive(Clone, Debug, Default)]
 pub struct ModuleEnv {
     pub types: BTreeMap<String, TypeDef>,
+    /// The type parameters of each record and enum, by the name of the type.
+    pub type_params: BTreeMap<String, Vec<String>>,
     pub aliases: BTreeMap<String, Type>,
     pub ctors: BTreeMap<String, CtorSig>,
     pub fns: BTreeMap<String, FnSig>,
@@ -151,45 +162,57 @@ fn check_imports(module: &Module, env: &ModuleEnv, seen: &Seen, errors: &mut Vec
 impl ModuleEnv {
     fn with_builtins() -> ModuleEnv {
         let mut env = ModuleEnv::default();
-        let (a, b) = (Type::Gen(0), Type::Gen(1));
-        let mut add = |name: &str, type_name: &str, tag: u32, fields: Vec<(&str, Type)>, result: Type, generics: u8| {
+        let (a, b) = (Type::Param("A".to_string()), Type::Param("B".to_string()));
+        let mut add = |name: &str, type_name: &str, tag: u32, fields: Vec<(&str, Type)>, result: Type, params: &[&str]| {
             let fields = fields.into_iter().map(|(n, t)| (n.to_string(), t)).collect();
-            env.ctors.insert(name.to_string(), CtorSig { name: name.to_string(), type_name: type_name.to_string(), tag, fields, result, is_record: false, generics });
+            let params = params.iter().map(|p| p.to_string()).collect();
+            env.ctors.insert(name.to_string(), CtorSig { name: name.to_string(), type_name: type_name.to_string(), tag, fields, result, is_record: false, params });
         };
-        add("None", "Option", 0, vec![], Type::option(a.clone()), 1);
-        add("Some", "Option", 1, vec![("value", a.clone())], Type::option(a.clone()), 1);
-        add("Ok", "Result", 0, vec![("value", a.clone())], Type::App(Con::Result, vec![a.clone(), b.clone()]), 2);
-        add("Err", "Result", 1, vec![("error", b.clone())], Type::App(Con::Result, vec![a.clone(), b.clone()]), 2);
-        add("Pair", "Pair", 0, vec![("first", a.clone()), ("second", b.clone())], Type::pair(a, b), 2);
+        add("None", "Option", 0, vec![], Type::option(a.clone()), &["A"]);
+        add("Some", "Option", 1, vec![("value", a.clone())], Type::option(a.clone()), &["A"]);
+        add("Ok", "Result", 0, vec![("value", a.clone())], Type::App(Con::Result, vec![a.clone(), b.clone()]), &["A", "B"]);
+        add("Err", "Result", 1, vec![("error", b.clone())], Type::App(Con::Result, vec![a.clone(), b.clone()]), &["A", "B"]);
+        add("Pair", "Pair", 0, vec![("first", a.clone()), ("second", b.clone())], Type::pair(a, b), &["A", "B"]);
         env
     }
 
-    pub fn resolve_type(&self, te: &TypeExpr) -> Result<Type, Diag> {
+    /// The type that `te` stands for. `params` are the type parameters of the
+    /// declaration it is written in.
+    pub fn resolve_type(&self, te: &TypeExpr, params: &[String]) -> Result<Type, Diag> {
         match te {
-            TypeExpr::Fn { params, ret, .. } => {
-                let params = params.iter().map(|p| self.resolve_type(p)).collect::<Result<Vec<_>, _>>()?;
-                Ok(Type::func(params, self.resolve_type(ret)?))
+            TypeExpr::Fn { params: takes, ret, .. } => {
+                let takes = takes.iter().map(|p| self.resolve_type(p, params)).collect::<Result<Vec<_>, _>>()?;
+                Ok(Type::func(takes, self.resolve_type(ret, params)?))
             }
             TypeExpr::Name { name, args, span } => {
-                if let Some(con) = Con::from_name(name) {
-                    if args.len() != con.arity() {
-                        let example = if con.arity() == 1 { format!("{}<Int>", name) } else { format!("{}<Text, Int>", name) };
-                        return Err(Diag::new(*span, format!("`{}` takes {} type argument{}, as in `{}`", name, con.arity(), if con.arity() == 1 { "" } else { "s" }, example)));
+                // Built-in and declared types take as many type arguments as they have parameters.
+                let takes = Con::from_name(name).map(Con::arity).or_else(|| self.type_params.get(name).map(Vec::len));
+                if let Some(takes) = takes.filter(|takes| *takes != args.len()) {
+                    if takes == 0 {
+                        return Err(Diag::new(*span, format!("`{}` does not take type arguments", name)));
                     }
-                    let args = args.iter().map(|a| self.resolve_type(a)).collect::<Result<Vec<_>, _>>()?;
-                    return Ok(Type::App(con, args));
+                    // As in `List<Int>`, or `Dict<Text, Int>`.
+                    let example = [vec!["Text"; (takes > 1) as usize], vec!["Int"; takes - (takes > 1) as usize]].concat().join(", ");
+                    return Err(Diag::new(*span, format!("`{}` takes {} type argument{}, as in `{}<{}>`", name, takes, if takes == 1 { "" } else { "s" }, name, example)));
+                }
+                if takes.is_some() {
+                    let args = args.iter().map(|a| self.resolve_type(a, params)).collect::<Result<Vec<_>, _>>()?;
+                    return Ok(match Con::from_name(name) {
+                        Some(con) => Type::App(con, args),
+                        None => Type::Named(name.clone(), args),
+                    });
                 }
                 if !args.is_empty() {
                     return Err(Diag::new(*span, format!("`{}` does not take type arguments", name)));
+                }
+                if params.contains(name) {
+                    return Ok(Type::Param(name.clone()));
                 }
                 if let Some(t) = Type::primitive(name) {
                     return Ok(t);
                 }
                 if let Some(t) = self.aliases.get(name) {
                     return Ok(t.clone());
-                }
-                if self.types.contains_key(name) {
-                    return Ok(Type::Named(name.clone()));
                 }
                 let d = Diag::new(*span, format!("unknown type `{}`", name));
                 Err(match name.as_str() {
@@ -211,7 +234,7 @@ impl ModuleEnv {
     /// The constructors of a type, in declaration order.
     pub fn ctors_of(&self, ty: &Type) -> Vec<&CtorSig> {
         let names: Vec<&str> = match ty {
-            Type::Named(name) => match self.types.get(name) {
+            Type::Named(name, _) => match self.types.get(name) {
                 Some(TypeDef::Record) => vec![name.as_str()],
                 Some(TypeDef::Enum { ctors }) => ctors.iter().map(String::as_str).collect(),
                 None => vec![],
@@ -224,19 +247,21 @@ impl ModuleEnv {
         names.into_iter().filter_map(|n| self.ctors.get(n)).collect()
     }
 
-    /// The fields of a constructor when it builds a value of the concrete type `ty`.
+    /// The fields of a constructor when it builds a value of the type `ty`:
+    /// the type arguments of `ty` take the place of the type's parameters.
     pub fn ctor_fields(&self, ctor: &CtorSig, ty: &Type) -> Vec<(String, Type)> {
         let args: &[Type] = match ty {
-            Type::App(_, args) => args,
+            Type::App(_, args) | Type::Named(_, args) => args,
             _ => &[],
         };
-        ctor.fields.iter().map(|(n, t)| (n.clone(), t.subst_gen(args))).collect()
+        let with: Vec<(String, Type)> = ctor.params.iter().cloned().zip(args.iter().cloned()).collect();
+        ctor.fields.iter().map(|(n, t)| (n.clone(), t.instantiate(&with))).collect()
     }
 
     /// The fields that `.name` can read from a value of this type: records and pairs.
     pub fn fields_of(&self, ty: &Type) -> Vec<(String, Type)> {
         match ty {
-            Type::Named(name) if self.types.get(name) == Some(&TypeDef::Record) => self.ctor_fields(&self.ctors[name], ty),
+            Type::Named(name, _) if self.types.get(name) == Some(&TypeDef::Record) => self.ctor_fields(&self.ctors[name], ty),
             Type::App(Con::Pair, _) => self.ctor_fields(&self.ctors["Pair"], ty),
             _ => Vec::new(),
         }
@@ -255,20 +280,24 @@ impl ModuleEnv {
 
     /// True when values of the type can contain a function.
     pub fn holds_fn(&self, ty: &Type) -> bool {
-        let fields_do = |name: &String| self.ctors_of(&Type::Named(name.clone())).iter().any(|c| c.fields.iter().any(|(_, ft)| ft.contains_fn()));
-        ty.contains_fn() || self.reachable_types(std::slice::from_ref(ty)).iter().any(fields_do)
+        let fields_do = |t: &Type| self.ctors_of(t).iter().any(|c| self.ctor_fields(c, t).iter().any(|(_, ft)| ft.contains_fn()));
+        ty.contains_fn() || self.reachable(std::slice::from_ref(ty)).iter().any(fields_do)
     }
 
-    /// Declared types that values of `ty` can contain, including `ty` itself.
-    pub fn reachable_types(&self, roots: &[Type]) -> BTreeSet<String> {
+    /// The declared types that values of `roots` can contain, the roots
+    /// included, each with the type arguments it has there.
+    pub fn reachable(&self, roots: &[Type]) -> BTreeSet<Type> {
         let mut seen = BTreeSet::new();
         let mut todo: Vec<Type> = roots.to_vec();
         while let Some(t) = todo.pop() {
             match &t {
-                Type::Named(name) => {
-                    if seen.insert(name.clone()) {
+                Type::Named(_, args) => {
+                    todo.extend(args.iter().cloned());
+                    // A type that holds itself with ever larger arguments has no
+                    // end of these; no type anyone writes nests this deep.
+                    if t.depth() <= MAX_TYPE_DEPTH && seen.insert(t.clone()) {
                         for ctor in self.ctors_of(&t) {
-                            todo.extend(ctor.fields.iter().map(|(_, ft)| ft.clone()));
+                            todo.extend(self.ctor_fields(ctor, &t).into_iter().map(|(_, ft)| ft));
                         }
                     }
                 }
@@ -282,6 +311,35 @@ impl ModuleEnv {
         }
         seen
     }
+
+    /// The same types, by name.
+    pub fn reachable_types(&self, roots: &[Type]) -> BTreeSet<String> {
+        let name = |t: Type| match t {
+            Type::Named(name, _) => Some(name),
+            _ => None,
+        };
+        self.reachable(roots).into_iter().filter_map(name).collect()
+    }
+}
+
+/// How deep the type arguments of a declared type may nest for the types it
+/// holds to be looked into.
+const MAX_TYPE_DEPTH: u32 = 8;
+
+/// The type parameters of a declaration, by name. A parameter cannot have
+/// the name of a type: `T` then means one thing wherever it is read.
+fn type_params(env: &ModuleEnv, params: &[(String, Span)], errors: &mut Vec<Diag>) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for (name, span) in params {
+        if Type::primitive(name).is_some() || Con::from_name(name).is_some() || env.type_params.contains_key(name) || env.aliases.contains_key(name) {
+            errors.push(Diag::new(*span, format!("`{}` is a type, so a type parameter needs another name", name)));
+        } else if names.contains(name) {
+            errors.push(Diag::new(*span, format!("type parameter `{}` is declared twice", name)));
+        } else {
+            names.push(name.clone());
+        }
+    }
+    names
 }
 
 /// Checks a whole module. On success the module's integer literals have been
@@ -321,14 +379,23 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
             errors.push(twice(module, "type", &t.name, t.name_span, first.name_span));
         } else {
             env.home.insert(t.name.clone(), module.file_of(t.name_span));
-            match &t.body {
-                TypeBody::Record(_) => {
+            match (&t.body, t.params.first()) {
+                (TypeBody::Record(_), _) => {
                     env.types.insert(t.name.clone(), TypeDef::Record);
                 }
-                TypeBody::Enum(variants) => {
+                (TypeBody::Enum(variants), _) => {
                     env.types.insert(t.name.clone(), TypeDef::Enum { ctors: variants.iter().map(|v| v.name.clone()).collect() });
                 }
-                TypeBody::Alias(_) => aliases.push(t),
+                (TypeBody::Alias(_), None) => aliases.push(t),
+                (TypeBody::Alias(_), Some((_, span))) => {
+                    errors.push(
+                        Diag::new(*span, format!("`{}` is a name for another type, and such a name takes no type parameters", t.name))
+                            .note("declare a record or an enum, or write the type out where it is used"),
+                    );
+                }
+            }
+            if !matches!(t.body, TypeBody::Alias(_)) {
+                env.type_params.insert(t.name.clone(), t.params.iter().map(|(name, _)| name.clone()).collect());
             }
         }
     }
@@ -338,7 +405,7 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
         let before = aliases.len();
         aliases.retain(|t| {
             let TypeBody::Alias(te) = &t.body else { return false };
-            match env.resolve_type(te) {
+            match env.resolve_type(te, &[]) {
                 Ok(ty) => {
                     env.aliases.insert(t.name.clone(), ty);
                     false
@@ -352,20 +419,20 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
     }
     for t in &aliases {
         let TypeBody::Alias(te) = &t.body else { continue };
-        let Err(d) = env.resolve_type(te) else { continue };
+        let Err(d) = env.resolve_type(te, &[]) else { continue };
         let cyclic = aliases.iter().any(|a| d.msg == format!("unknown type `{}`", a.name));
         errors.push(if cyclic { Diag::new(t.name_span, format!("type alias `{}` is defined in terms of itself", t.name)) } else { d });
     }
 
     // Constructors.
-    let resolve_fields = |env: &ModuleEnv, fields: &[FieldDecl], errors: &mut Vec<Diag>| -> Vec<(String, Type)> {
+    let resolve_fields = |env: &ModuleEnv, fields: &[FieldDecl], params: &[String], errors: &mut Vec<Diag>| -> Vec<(String, Type)> {
         let mut out: Vec<(String, Type)> = Vec::new();
         for f in fields {
             if out.iter().any(|(n, _)| *n == f.name) {
                 errors.push(Diag::new(f.span, format!("field `{}` is declared twice", f.name)));
                 continue;
             }
-            match env.resolve_type(&f.ty) {
+            match env.resolve_type(&f.ty, params) {
                 Ok(t) => out.push((f.name.clone(), t)),
                 Err(d) => errors.push(d),
             }
@@ -376,23 +443,25 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
         if !env.types.contains_key(&t.name) {
             continue;
         }
+        let params = type_params(&env, &t.params, errors);
+        let result = Type::Named(t.name.clone(), params.iter().cloned().map(Type::Param).collect());
         let add = |env: &mut ModuleEnv, name: &str, span: Span, tag: u32, fields: Vec<(String, Type)>, is_record: bool, errors: &mut Vec<Diag>| {
             let clash = env.ctors.contains_key(name) || (name != t.name && env.types.get(name) == Some(&TypeDef::Record));
             if clash {
                 errors.push(Diag::new(span, format!("constructor `{}` is already defined", name)));
             } else {
-                let sig = CtorSig { name: name.to_string(), type_name: t.name.clone(), tag, fields, result: Type::Named(t.name.clone()), is_record, generics: 0 };
+                let sig = CtorSig { name: name.to_string(), type_name: t.name.clone(), tag, fields, result: result.clone(), is_record, params: params.clone() };
                 env.ctors.insert(name.to_string(), sig);
             }
         };
         match &t.body {
             TypeBody::Record(fields) => {
-                let fields = resolve_fields(&env, fields, errors);
+                let fields = resolve_fields(&env, fields, &params, errors);
                 add(&mut env, &t.name, t.name_span, 0, fields, true, errors);
             }
             TypeBody::Enum(variants) => {
                 for (tag, v) in variants.iter().enumerate() {
-                    let fields = resolve_fields(&env, &v.fields, errors);
+                    let fields = resolve_fields(&env, &v.fields, &params, errors);
                     add(&mut env, &v.name, v.span, tag as u32, fields, false, errors);
                 }
             }
@@ -412,13 +481,13 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
     }
 
     // Function and law signatures.
-    let resolve_params = |env: &ModuleEnv, params: &[Param], errors: &mut Vec<Diag>| -> Vec<(String, Type)> {
+    let resolve_params = |env: &ModuleEnv, params: &[Param], generics: &[String], errors: &mut Vec<Diag>| -> Vec<(String, Type)> {
         let mut out: Vec<(String, Type)> = Vec::new();
         for p in params {
             if out.iter().any(|(n, _)| *n == p.name) {
                 errors.push(Diag::new(p.span, format!("parameter `{}` is declared twice", p.name)));
             }
-            match env.resolve_type(&p.ty) {
+            match env.resolve_type(&p.ty, generics) {
                 Ok(t) => out.push((p.name.clone(), t)),
                 Err(d) => errors.push(d),
             }
@@ -434,12 +503,13 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
             errors.push(twice(module, "function", &f.name, f.name_span, first.name_span));
             continue;
         }
-        let params = resolve_params(&env, &f.params, errors);
+        let generics = type_params(&env, &f.generics, errors);
+        let params = resolve_params(&env, &f.params, &generics, errors);
         if let Some(p) = f.params.iter().find(|p| p.name == "result") {
             errors.push(Diag::new(p.span, "a parameter cannot be named `result`").note("`result` names the return value inside `ensures`"));
         }
         let ret = match &f.ret {
-            Some(te) => env.resolve_type(te).unwrap_or_else(|d| {
+            Some(te) => env.resolve_type(te, &generics).unwrap_or_else(|d| {
                 errors.push(d);
                 Type::Unit
             }),
@@ -475,12 +545,12 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
         } else if let Some((_, span)) = f.calls.first() {
             errors.push(Diag::new(*span, format!("`calls` lists what a derived body may call, but `{}` has a written body", f.name)));
         }
-        if f.name == "main" && (!f.params.is_empty() || ret != Type::Unit || f.is_derived()) {
+        if f.name == "main" && (!f.params.is_empty() || !generics.is_empty() || ret != Type::Unit || f.is_derived()) {
             errors.push(Diag::new(f.name_span, "`main` takes no parameters, returns nothing and has a written body"));
         }
         let calls = f.calls.iter().map(|(n, _)| n.clone()).collect();
         env.home.insert(f.name.clone(), module.file_of(f.name_span));
-        env.fns.insert(f.name.clone(), FnSig { name: f.name.clone(), params, ret, effects, derived: f.is_derived(), calls });
+        env.fns.insert(f.name.clone(), FnSig { name: f.name.clone(), generics, params, ret, effects, derived: f.is_derived(), calls });
     }
     for f in module.fns() {
         for (callee, span) in &f.calls {
@@ -501,7 +571,7 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
             errors.push(twice(module, "law", &l.name, l.name_span, first.name_span));
             continue;
         }
-        let params = resolve_params(&env, &l.params, errors);
+        let params = resolve_params(&env, &l.params, &[], errors);
         env.laws.insert(l.name.clone(), LawSig { name: l.name.clone(), params });
     }
 
@@ -531,7 +601,7 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
 /// Nesting depth of the smallest value of a type, given what is known so far.
 fn min_depth(t: &Type, known: &BTreeMap<String, u32>) -> Option<u32> {
     match t {
-        Type::Named(name) => known.get(name).copied(),
+        Type::Named(name, _) => known.get(name).copied(),
         Type::App(Con::Pair, args) => Some(1 + args.iter().map(|a| min_depth(a, known)).collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(0)),
         Type::App(Con::Result, args) => args.iter().filter_map(|a| min_depth(a, known)).min().map(|d| d + 1),
         // Lists, options and dictionaries can be empty.
@@ -545,7 +615,7 @@ fn compute_depths(env: &mut ModuleEnv) {
     loop {
         let mut changed = false;
         for name in env.types.keys() {
-            let ty = Type::Named(name.clone());
+            let ty = Type::named(name);
             let best = env.ctors_of(&ty).iter().filter_map(|c| env.ctor_depth(c)).min();
             if let Some(d) = best {
                 if env.depths.get(name).is_none_or(|old| d < *old) {
@@ -564,15 +634,16 @@ fn check_fn(env: &ModuleEnv, f: &mut FnDecl, errors: &mut Vec<Diag>, seen: &mut 
     let sig = &env.fns[&f.name];
     let params: Vec<(Rc<str>, Type)> = sig.params.iter().map(|(n, t)| (Rc::from(n.as_str()), t.clone())).collect();
     for e in &mut f.requires {
-        check_clause(env, &params, e, "a `requires` clause", errors, seen);
+        check_clause(env, &sig.generics, &params, e, "a `requires` clause", errors, seen);
     }
     let mut with_result = params.clone();
     with_result.push((Rc::from("result"), sig.ret.clone()));
     for e in &mut f.ensures {
-        check_clause(env, &with_result, e, "an `ensures` clause", errors, seen);
+        check_clause(env, &sig.generics, &with_result, e, "an `ensures` clause", errors, seen);
     }
     for e in &mut f.examples {
-        check_clause(env, &[], e, "an `example`", errors, seen);
+        // An example stands outside the function: it calls it at types of its own.
+        check_clause(env, &[], &[], e, "an `example`", errors, seen);
         if !free_names(e, &[]).contains(&f.name) {
             errors.push(Diag::new(e.span, format!("this example never calls `{}`", f.name)));
         }
@@ -597,13 +668,16 @@ fn check_fn(env: &ModuleEnv, f: &mut FnDecl, errors: &mut Vec<Diag>, seen: &mut 
 fn check_law(env: &ModuleEnv, law: &mut LawDecl, errors: &mut Vec<Diag>, seen: &mut Seen) {
     let params: Vec<(Rc<str>, Type)> = env.laws[&law.name].params.iter().map(|(n, t)| (Rc::from(n.as_str()), t.clone())).collect();
     for e in &mut law.requires {
-        check_clause(env, &params, e, "a `requires` clause", errors, seen);
+        check_clause(env, &[], &params, e, "a `requires` clause", errors, seen);
     }
-    check_clause(env, &params, &mut law.body, "a law", errors, seen);
+    check_clause(env, &[], &params, &mut law.body, "a law", errors, seen);
 }
 
-fn check_clause(env: &ModuleEnv, scope: &[(Rc<str>, Type)], e: &mut Expr, what: &'static str, errors: &mut Vec<Diag>, seen: &mut Seen) {
+/// Checks a clause, which must be a Bool. `generics` are the type parameters
+/// in scope and `scope` the names.
+fn check_clause(env: &ModuleEnv, generics: &[String], scope: &[(Rc<str>, Type)], e: &mut Expr, what: &'static str, errors: &mut Vec<Diag>, seen: &mut Seen) {
     let mut cx = Cx::new(env);
+    cx.generics = generics.to_vec();
     cx.pure_context = Some(what);
     cx.scope = scope.to_vec();
     let t = cx.infer(e, Some(&Type::Bool));
@@ -630,6 +704,7 @@ pub struct BodyCheck {
 /// built-ins and the listed functions.
 pub fn check_body(env: &ModuleEnv, sig: &FnSig, body: &mut Expr, allowed: Option<&BTreeSet<String>>) -> BodyCheck {
     let mut cx = Cx::new(env);
+    cx.generics = sig.generics.clone();
     cx.allowed = allowed;
     if allowed.is_some() {
         cx.pure_context = Some("a derived body");
@@ -705,11 +780,25 @@ struct Cx<'a> {
     effects: BTreeMap<String, Span>,
     pending: Vec<(Type, Class, Span)>,
     seen: Seen,
+    /// The type parameters of the function whose code this is.
+    generics: Vec<String>,
 }
 
 impl<'a> Cx<'a> {
     fn new(env: &'a ModuleEnv) -> Cx<'a> {
-        Cx { env, subst: Subst::default(), scope: Vec::new(), errors: Vec::new(), allowed: None, pure_context: None, lambda_depth: 0, effects: BTreeMap::new(), pending: Vec::new(), seen: Seen::new() }
+        Cx {
+            env,
+            subst: Subst::default(),
+            scope: Vec::new(),
+            errors: Vec::new(),
+            allowed: None,
+            pure_context: None,
+            lambda_depth: 0,
+            effects: BTreeMap::new(),
+            pending: Vec::new(),
+            seen: Seen::new(),
+            generics: Vec::new(),
+        }
     }
 
     fn err(&mut self, d: Diag) -> Type {
@@ -740,7 +829,7 @@ impl<'a> Cx<'a> {
 
     fn resolve_type(&mut self, te: &TypeExpr) -> Type {
         type_names(te, &mut self.seen);
-        match self.env.resolve_type(te) {
+        match self.env.resolve_type(te, &self.generics) {
             Ok(t) => t,
             Err(d) => self.err(d),
         }
@@ -824,7 +913,7 @@ impl<'a> Cx<'a> {
                 let d = Diag::new(span, format!("a value of type `{}` has no field `{}`", rt, name));
                 let d = match &rt {
                     Type::Var(_) => Diag::new(span, format!("cannot tell what `.{}` refers to: the type of the value is not known here", name)).note("annotate the lambda parameter or the `let`"),
-                    Type::Named(_) if self.env.fields_of(&rt).is_empty() => d.note("this is an enum; read its fields with `match`"),
+                    Type::Named(..) if self.env.fields_of(&rt).is_empty() => d.note("this is an enum; read its fields with `match`"),
                     _ if builtins::lookup(name).is_some() || self.env.fns.contains_key(name.as_str()) => d.note(format!("to call the function, write `{}(…)`", name)),
                     _ => d,
                 };
@@ -840,7 +929,7 @@ impl<'a> Cx<'a> {
                 let rt = self.infer(recv, want);
                 let resolved = self.subst.resolve(&rt);
                 let fields = match &resolved {
-                    Type::Named(_) => self.env.fields_of(&resolved),
+                    Type::Named(..) => self.env.fields_of(&resolved),
                     _ => Vec::new(),
                 };
                 if fields.is_empty() {
@@ -976,7 +1065,8 @@ impl<'a> Cx<'a> {
             if !sig.effects.is_empty() {
                 self.errors.push(Diag::new(span, format!("`{}` performs effects, so it can be called but not passed around as a value", name)));
             }
-            return Type::func(sig.params.iter().map(|(_, t)| t.clone()).collect(), sig.ret.clone());
+            let (params, ret) = self.signature(sig);
+            return Type::func(params, ret);
         }
         if let Some(b) = builtins::lookup(name) {
             if b.effect.is_some() {
@@ -1023,12 +1113,19 @@ impl<'a> Cx<'a> {
                 Type::Fn(params, _) => params,
                 _ => return None,
             },
-            (None, Some(sig), _) => sig.params.iter().map(|(_, t)| t.clone()).collect(),
+            (None, Some(sig), _) => self.signature(sig).0,
             // An overloaded built-in is chosen by its first argument, which so has nothing to go by.
             (None, None, [only]) => self.subst.instantiate(only).0,
             _ => return None,
         };
         params.into_iter().next()
+    }
+
+    /// The types of a function's parameters and result as one use of it sees
+    /// them: each type parameter is a type that this use has yet to settle.
+    fn signature(&mut self, sig: &FnSig) -> (Vec<Type>, Type) {
+        let with: Vec<(String, Type)> = sig.generics.iter().map(|g| (g.clone(), self.subst.fresh())).collect();
+        (sig.params.iter().map(|(_, t)| t.instantiate(&with)).collect(), sig.ret.instantiate(&with))
     }
 
     /// Records that the code here refers to a user function.
@@ -1059,9 +1156,9 @@ impl<'a> Cx<'a> {
         if let Some(sig) = env.fns.get(name) {
             self.use_fn(name, span);
             self.perform(&sig.effects, name, span);
-            let params: Vec<Type> = sig.params.iter().map(|(_, t)| t.clone()).collect();
+            let (params, ret) = self.signature(sig);
             self.args(&format!("`{}`", name), &params, first, args, span);
-            return sig.ret.clone();
+            return ret;
         }
         if let Some(b) = builtins::lookup(name) {
             return self.call_builtin(b, first, args, span);
@@ -1195,13 +1292,13 @@ impl<'a> Cx<'a> {
             return self.err(d);
         };
         self.seen.push((ctor.type_name.clone(), span));
-        let fresh: Vec<Type> = (0..ctor.generics).map(|_| self.subst.fresh()).collect();
-        let result = ctor.result.subst_gen(&fresh);
+        let fresh: Vec<(String, Type)> = ctor.params.iter().map(|p| (p.clone(), self.subst.fresh())).collect();
+        let result = ctor.result.instantiate(&fresh);
         if let Some(w) = want {
             // Only a hint; the caller reports a mismatch.
             self.subst.try_unify(&result, w);
         }
-        let fields: Vec<(String, Type)> = ctor.fields.iter().map(|(n, t)| (n.clone(), t.subst_gen(&fresh))).collect();
+        let fields: Vec<(String, Type)> = ctor.fields.iter().map(|(n, t)| (n.clone(), t.instantiate(&fresh))).collect();
         let named = args.iter().filter(|a| a.name.is_some()).count();
         if named != 0 && named != args.len() {
             for a in args.iter_mut() {
@@ -1263,15 +1360,15 @@ impl<'a> Cx<'a> {
                     return;
                 };
                 self.seen.push((ctor.type_name.clone(), pat.span));
-                let fresh: Vec<Type> = (0..ctor.generics).map(|_| self.subst.fresh()).collect();
-                self.pattern_type(&ctor.result.subst_gen(&fresh), ty, pat.span);
+                let fresh: Vec<(String, Type)> = ctor.params.iter().map(|p| (p.clone(), self.subst.fresh())).collect();
+                self.pattern_type(&ctor.result.instantiate(&fresh), ty, pat.span);
                 if args.len() != ctor.fields.len() {
                     let n = ctor.fields.len();
                     self.errors.push(Diag::new(pat.span, format!("`{}` has {} field{}, but this pattern has {}", name, n, if n == 1 { "" } else { "s" }, args.len())));
                 }
                 for (i, sub) in args.iter().enumerate() {
                     let ft = match ctor.fields.get(i) {
-                        Some((_, ft)) => ft.subst_gen(&fresh),
+                        Some((_, ft)) => ft.instantiate(&fresh),
                         None => self.subst.fresh(),
                     };
                     self.pattern(sub, &ft);
@@ -1741,6 +1838,56 @@ type Money = Int
         fails("law bad(a: Int) { a + 1 }", "a law must be a Bool");
     }
 
+    #[test]
+    fn type_parameters_stand_for_any_type() {
+        let types = "type Bush<T> = Tip | Fork(left: Bush<T>, value: T, right: Bush<T>)\ntype Box<T> = { value: T }\ntype Either<L, R> = Left(l: L) | Right(r: R)\n";
+        let ok = |src: &str| ok(&format!("{types}{src}"));
+        let fails = |src: &str, needle: &str| fails(&format!("{types}{src}"), needle);
+        // A generic function is written once and used at any type.
+        ok("fn single<T>(x: T) -> Bush<T> { Fork(Tip, x, Tip) }\nfn depth<T>(t: Bush<T>) -> Int { match t { Tip => 0, Fork(l, _, r) => 1 + max(depth(l), depth(r)) } }\n\
+            fn three() -> Int { depth(single(1)) + depth(single(\"a\")) + depth(single(single([true]))) }\nfn each(xs: List<Text>) -> List<Bush<Text>> { map(xs, single) }");
+        ok("fn first_or<T>(xs: List<T>, default: T) -> T ensures contains(xs, result) || result == default { unwrap_or(first(xs), default) }");
+        ok("fn unbox<T>(b: Box<T>) -> T { b.value }\nfn rebox(b: Box<Int>) -> Box<Int> { b with (value: unbox(b) + 1) }\nfn every(xs: List<Int>) -> List<Box<Int>> { map(xs, x => Box(x)) }");
+        ok("fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A> { Pair(p.second, p.first) }\nfn there() -> Pair<Text, Int> { swap(Pair(1, \"a\")) }");
+        ok("fn pick<L, R>(e: Either<L, R>, l: (L) -> Int, r: (R) -> Int) -> Int { match e { Left(x) => l(x), Right(y) => r(y) } }");
+        ok("fn keep<T>(xs: List<T>, x: T) -> List<T> { let same: List<T> = filter(xs, (y: T) => y == x)\n same }");
+        ok("type Bushes = List<Bush<Int>>\nfn count_all(ts: Bushes) -> Int { length(ts) }");
+        ok("fn first_or<T>(xs: List<T>, default: T) -> T example first_or([1], 2) == 1 example first_or([], \"a\") == \"a\"");
+        // Inside its function a type parameter is a type like no other: its values
+        // can be handed on and compared for equality, and that is all.
+        fails("fn f<T>(x: T) -> Int { x + 1 }", "`+` adds numbers and joins texts or lists, but this is `T`");
+        fails("fn f<T>(x: T) -> T { 1 }", "`f` returns `T`, but its body produces `Int`");
+        fails("fn f<T>(a: T, b: T) -> Bool { a < b }", "`T` values have no order");
+        fails("fn f<A, B>(a: A, b: B) -> Bool { a == b }", "expected `A`, found `B`");
+        fails("fn f(x: Int) -> Int { let y: T = x\n y }", "unknown type `T`");
+        // Where the function is used, the parameter is one type, which the use settles.
+        fails("fn first_or<T>(xs: List<T>, d: T) -> T { unwrap_or(first(xs), d) }\nfn g() -> Int { first_or([1], \"x\") }", "expected `Int`, found `Text`");
+        fails("fn g() -> Box<Int> { Box(\"x\") }", "expected `Int`, found `Text`");
+        fails("fn g(b: Box<Int>) -> Box<Text> { b with (value: \"x\") }", "expected `Int`, found `Text`");
+        fails("fn g(e: Either<Int, Text>) -> Int { match e { Left(n) => n } }", "does not cover `Right(_)`");
+        fails("fn g(a: Box<(Int) -> Int>, b: Box<(Int) -> Int>) -> Bool { a == b }", "functions cannot be compared");
+    }
+
+    #[test]
+    fn type_parameters_are_declared_with_care() {
+        let types = "type Box<T> = { value: T }\ntype Either<L, R> = Left(l: L) | Right(r: R)\n";
+        let fails = |src: &str, needle: &str| fails(&format!("{types}{src}"), needle);
+        fails("fn f(b: Box) -> Int { 1 }", "`Box` takes 1 type argument, as in `Box<Int>`");
+        fails("fn f(e: Either<Int>) -> Int { 1 }", "`Either` takes 2 type arguments, as in `Either<Text, Int>`");
+        fails("fn f(m: Money<Int>) -> Int { 1 }", "`Money` does not take type arguments");
+        fails("fn f(i: Item<Int>) -> Int { 1 }", "`Item` does not take type arguments");
+        fails("fn f<T>(x: T<Int>) -> Int { 1 }", "`T` does not take type arguments");
+        fails("fn f<Int>(x: Int) -> Int { x }", "`Int` is a type, so a type parameter needs another name");
+        fails("fn f<Item>(x: Item) -> Int { 1 }", "`Item` is a type, so a type parameter needs another name");
+        fails("fn f<Money>(x: Money) -> Int { 1 }", "`Money` is a type, so a type parameter needs another name");
+        fails("fn f<T, T>(x: T) -> T { x }", "type parameter `T` is declared twice");
+        fails("type Pairs<T> = List<T>", "`Pairs` is a name for another type, and such a name takes no type parameters");
+        fails("type Loop<T> = { next: Loop<T>, value: T }", "type `Loop` has no values");
+        fails("fn main<T>() {}", "`main` takes no parameters");
+        // A type may hold itself with other arguments than its own.
+        ok("type Nest<T> = Stop | More(inner: Nest<List<T>>)\nfn levels<T>(n: Nest<T>) -> Int { match n { Stop => 0, More(inner) => 1 + levels(inner) } }\nfn same(n: Nest<Int>) -> Bool { n == n }");
+    }
+
     const LIB: &str = "type Shape = Dot | Square(side: Int)\ntype Money = Int\nfn dot() -> Shape { Dot }\n\
                        fn area(s: Shape) -> Int { match s { Dot => 0, Square(side) => side * side } }\nfn half(x: Money) -> Money { x / 2 }\n\
                        law halves(x: Int) { x < 0 || half(x) * 2 <= x }\n";
@@ -1806,7 +1953,7 @@ type Money = Int
         let full = format!("{}type Order = {{ items: List<Item>, shape: Option<Shape> }}", PRELUDE);
         let mut module = parse_module(&full).unwrap();
         let env = check_module(&mut module).unwrap();
-        let reach: Vec<String> = env.reachable_types(&[Type::Named("Order".into())]).into_iter().collect();
+        let reach: Vec<String> = env.reachable_types(&[Type::named("Order")]).into_iter().collect();
         assert_eq!(reach, ["Item", "Order", "Shape"]);
         assert_eq!(env.depths["Tree"], 1);
         assert_eq!(env.depths["Item"], 1);

@@ -236,7 +236,7 @@ impl<'a> Gen<'a> {
                 }
                 Value::Dict(Rc::new(map))
             }
-            Type::Named(name) => {
+            Type::Named(name, _) => {
                 let env = self.env;
                 let ctors = env.ctors_of(ty);
                 let smallest = env.depths.get(name).copied();
@@ -246,10 +246,10 @@ impl<'a> Gen<'a> {
                     return None;
                 }
                 let ctor = choices[self.rng.below(choices.len() as u64) as usize];
-                let fields = ctor.fields.iter().map(|(_, ft)| self.value(ft, inner)).collect::<Option<Vec<_>>>()?;
+                let fields = env.ctor_fields(ctor, ty).iter().map(|(_, ft)| self.value(ft, inner)).collect::<Option<Vec<_>>>()?;
                 Value::data(self.prog.ctors.get(&ctor.name)?.clone(), fields)
             }
-            Type::Fn(..) | Type::Var(_) | Type::Gen(_) => return None,
+            Type::Fn(..) | Type::Var(_) | Type::Gen(_) | Type::Param(_) => return None,
         })
     }
 }
@@ -279,7 +279,7 @@ fn every_value(env: &ModuleEnv, prog: &Program, ty: &Type, limit: usize, inside:
             ok.chain(every_value(env, prog, &args[1], limit, inside)?.into_iter().map(Value::err)).collect()
         }
         Type::App(Con::Pair, args) => every_tuple(env, prog, args, limit, inside)?.into_iter().map(|mut pair| Value::pair(pair.remove(0), pair.remove(0))).collect(),
-        Type::Named(name) => {
+        Type::Named(name, _) => {
             if inside.contains(name) {
                 return None;
             }
@@ -382,7 +382,7 @@ type Chain = { next: Option<Chain>, value: Int }
 
     #[test]
     fn generates_every_kind_of_value() {
-        let named = |n: &str| Type::Named(n.to_string());
+        let named = Type::named;
         let trees = cases(&[named("Tree")], 60);
         assert_eq!(trees[0], "Leaf");
         assert!(trees.iter().any(|t| t.starts_with("Node(Node(")), "{trees:?}");
@@ -396,6 +396,25 @@ type Chain = { next: Option<Chain>, value: Int }
         let mixed = cases(&[Type::Bool, Type::Float, Type::option(Type::pair(Type::Int, Type::Unit))], 40);
         assert!(mixed.iter().any(|m| m.contains("Some(Pair(")));
         assert!(mixed.iter().any(|m| m.contains(".25") || m.contains(".5") || m.contains(".75")));
+    }
+
+    #[test]
+    fn generates_values_of_types_that_take_arguments() {
+        let (_, env, prog) = setup("type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)\ntype Both<A, B> = { a: A, b: B }\ntype Light = Red | Green");
+        let tree = |of: Type| Type::Named("Tree".to_string(), vec![of]);
+        let cases = |ty: Type| generate_cases(&env, &prog, "t", &[("x".to_string(), ty)], &Pool::default(), 60).map(|cases| cases.iter().map(|c| c[0].literal()).collect::<Vec<_>>());
+        // The fields of a case are of the types its arguments make them.
+        let texts = cases(tree(Type::Text)).unwrap();
+        assert_eq!(texts[0], "Leaf");
+        assert!(texts.iter().any(|t| t.starts_with("Node(") && t.contains('"')), "{texts:?}");
+        let nested = cases(tree(tree(Type::Bool))).unwrap();
+        assert!(nested.iter().any(|t| t.contains(", Node(") && (t.contains("true") || t.contains("false"))), "{nested:?}");
+        // Where the arguments have few values, so has the type.
+        let both = Type::Named("Both".to_string(), vec![Type::Bool, Type::named("Light")]);
+        let all = every_case(&env, &prog, &[("x".to_string(), both)], &BTreeMap::new(), 100).unwrap();
+        assert_eq!(all.iter().map(|c| c[0].literal()).collect::<Vec<_>>(), ["Both(a: false, b: Red)", "Both(a: false, b: Green)", "Both(a: true, b: Red)", "Both(a: true, b: Green)"]);
+        // A type parameter stands for no type in particular: nothing can be generated for it.
+        assert!(cases(tree(Type::Param("T".to_string()))).is_none());
     }
 
     #[test]
@@ -424,8 +443,8 @@ type Chain = { next: Option<Chain>, value: Int }
         let (_, env, prog) = setup("type Chain = { next: Result<Chain, Int> }\ntype Other = { next: Result<Int, Other> }");
         let pool = Pool::default();
         let mut gen = Gen::new(&env, &prog, 7, &pool);
-        assert_eq!(gen.value(&Type::Named("Chain".to_string()), 0).unwrap().literal(), "Chain(next: Err(0))");
-        assert_eq!(gen.value(&Type::Named("Other".to_string()), 0).unwrap().literal(), "Other(next: Ok(0))");
-        assert!((1..40).all(|size| gen.value(&Type::Named("Chain".to_string()), size).is_some()));
+        assert_eq!(gen.value(&Type::named("Chain"), 0).unwrap().literal(), "Chain(next: Err(0))");
+        assert_eq!(gen.value(&Type::named("Other"), 0).unwrap().literal(), "Other(next: Ok(0))");
+        assert!((1..40).all(|size| gen.value(&Type::named("Chain"), size).is_some()));
     }
 }

@@ -205,7 +205,8 @@ impl Program {
             prog.ctors.insert(name.to_string(), builtin_ctor(name).unwrap());
         }
         for (name, sig) in &env.ctors {
-            if sig.generics == 0 {
+            // The built-in ones are in already.
+            if !prog.ctors.contains_key(name) {
                 let info = CtorInfo { name: name.clone(), type_name: sig.type_name.clone(), tag: sig.tag, fields: sig.fields.iter().map(|(n, _)| n.clone()).collect(), is_record: sig.is_record };
                 prog.ctors.insert(name.clone(), Rc::new(info));
             }

@@ -271,6 +271,50 @@ affected  fn arrival(departs: Time, takes: Int) -> Time    (source unchanged)
 unchanged: 3 functions, 1 type, 1 law
 ```
 
+## Types and functions for any type
+
+A record, an enum or a function can be declared once for every type of
+value. [`examples/generic.writ`](examples/generic.writ):
+
+```writ
+type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)
+
+fn in_order<T>(t: Tree<T>) -> List<T>
+  intent "The values of the tree, from left to right."
+  example in_order(Leaf) == []
+  example in_order(Node(Leaf, 1, Leaf)) == [1]
+  example in_order(Node(Node(Leaf, 1, Leaf), 2, Leaf)) == [1, 2]
+  example in_order(Node(Node(Leaf, 1, Leaf), 2, Node(Leaf, 3, Leaf))) == [1, 2, 3]
+  example in_order(Node(Leaf, 3, Leaf)) == [3]
+```
+
+The `<T>` is part of the spec, and a strong part. Inside `in_order` nothing
+is known about a `T`: a value of it can be handed on, stored and compared
+with `==`, and that is all. A body that adds to one, or makes one up, does
+not type-check, whoever wrote it. So a reviewer reads off the signature
+what the function cannot do, and the search engine has few bodies left to
+choose from. It derives
+
+```writ
+match t {
+  Leaf => []
+  Node(left, value, right) => append(in_order(left), value) + in_order(right)
+}
+```
+
+and a `mirror` that swaps the two sides all the way down, and checks the law
+that holds the two to each other, `in_order(mirror(t)) == reverse(in_order(t))`.
+Examples may use any type. Contracts and laws about generic code are checked
+with `Int` in the place of `T`.
+
+```console
+$ writ run examples/generic.writ
+follow the changes
+changes the follow
+1
+0
+```
+
 ## The AI in the compiler
 
 Two engines derive bodies. Both hand their result to the same type checker and
@@ -384,8 +428,10 @@ Writ 0.1 is a working prototype: a complete front end, a type and effect
 checker, an interpreter, two derivation engines, verification, lock files and
 the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
 
-- There are no user-defined generics and no type invariants yet. The files
-  of a program share one set of names: there are no namespaces.
+- A type parameter cannot be constrained: there is no way to say that a `T`
+  has an order, so a generic `sort` cannot be written. There are no
+  invariants on types. The files of a program share one set of names: there
+  are no namespaces.
 - It is interpreted. There is no native or JavaScript back end.
 - Verification is testing, except where a function or a law has at most
   10,000 possible inputs (enums, Bools, numbers that `requires` confines to
@@ -409,6 +455,7 @@ the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
 | [`examples/shapes.writ`](examples/shapes.writ) | Enums, floats, and contracts that callers have to respect. |
 | [`examples/recursion.writ`](examples/recursion.writ) | Factorial, Fibonacci and two tree functions: bodies that call themselves, found by search. |
 | [`examples/trip.writ`](examples/trip.writ), [`clock.writ`](examples/clock.writ) | A program of two files: imports, and a lock file for each. |
+| [`examples/generic.writ`](examples/generic.writ) | A tree of any type of value, and functions written once for every type. |
 | [`examples/text.writ`](examples/text.writ), [`gcd.writ`](examples/gcd.writ) | Bodies a model derived, pinned in their lock files. |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | The reasoning, the pipeline, the two engines, and what you have to trust. |
 | [`docs/LANGUAGE.md`](docs/LANGUAGE.md) | The language reference. |

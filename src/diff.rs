@@ -167,7 +167,7 @@ fn compare_behaviour(old: &Built, new: &Built, old_f: &FnDecl, new_f: &FnDecl, c
     let mut pool = Pool::of_fn(new_f);
     pool.merge(&Pool::of_fn(old_f));
     pool.merge(changes);
-    let every = |built: &Built, f: &FnDecl, sig: &crate::check::FnSig| inputs(&built.env, &built.program, &f.name, &sig.params, &f.requires, &pool, limits).filter(|found| found.all);
+    let every = |built: &Built, f: &FnDecl, sig: &crate::check::FnSig| inputs(&built.env, &built.program, &f.name, &sig.grounded(), &f.requires, &pool, limits).filter(|found| found.all);
     let (cases, all) = match (every(new, new_f, new_sig), every(old, old_f, old_sig)) {
         // Few enough inputs on both sides to try them all: nothing is left to chance.
         (Some(after), Some(before)) => {
@@ -177,7 +177,7 @@ fn compare_behaviour(old: &Built, new: &Built, old_f: &FnDecl, new_f: &FnDecl, c
             cases.dedup();
             (cases, true)
         }
-        _ => match generate_cases(&new.env, &new.program, &new_f.name, &new_sig.params, &pool, limits.cases) {
+        _ => match generate_cases(&new.env, &new.program, &new_f.name, &new_sig.grounded(), &pool, limits.cases) {
             Some(cases) => (cases, false),
             None => return Behaviour::NotCompared("it takes a function, and functions cannot be generated".to_string()),
         },
@@ -607,6 +607,19 @@ law empty_is_free(x: Int) { total([]) == 0 }
         // Moving a function to another file changes nothing it means.
         let moved = compare(&[("app.writ", app), ("lib.writ", lib)], &[("all.writ", "fn half(x: Int) -> Int { x / 2 }\nfn quarter(x: Int) -> Int { half(half(x)) }\n")]).unwrap();
         assert!(!moved.changed, "{}", moved.text);
+    }
+
+    #[test]
+    fn generic_functions_are_compared_at_ints() {
+        let old = "type Box<T> = { value: T }\nfn first_or<T>(xs: List<T>, default: Box<T>) -> T { unwrap_or(first(xs), default.value) }";
+        let report = run(old, &old.replace("first(xs)", "last(xs)"));
+        assert_eq!(report.risks.behaviour, ["first_or"], "{}", report.text);
+        assert!(report.text.contains("changed   fn first_or<T>(xs: List<T>, default: Box<T>) -> T\n    body:\n"), "{}", report.text);
+        assert!(report.text.contains("    behaviour: differs on "), "{}", report.text);
+        // The parameters of a type are part of what it is.
+        let report = run(old, &old.replace("type Box<T> = { value: T }", "type Box<T> = { value: T, spare: Option<T> }").replace("default.value", "unwrap_or(default.spare, default.value)"));
+        assert!(report.text.contains("changed   type Box<T> = { value: T, spare: Option<T> }\n       was type Box<T> = { value: T }\n"), "{}", report.text);
+        assert!(report.text.contains("    behaviour: not compared (the types it works on changed)\n"), "{}", report.text);
     }
 
     #[test]

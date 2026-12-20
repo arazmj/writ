@@ -1,0 +1,29 @@
+// Lock file for generic.writ. Written by `writ build`; do not edit.
+// Each body below was derived by the compiler and is re-verified on every build.
+writ_lock 1
+
+derived first_or by "search/2" spec "d585c68e9c89aeff9839" ask "bf6699804d2678095bf1"
+{
+  unwrap_or(first(xs), default)
+}
+
+derived count_of by "search/2" spec "4363d1446b2cd88e42dc" ask "fa2c6b761424c847c6fe"
+{
+  count(xs, y => y == x)
+}
+
+derived mirror by "search/2" spec "b9e4c1a36d4442aff99f" ask "f627af1a58197cf0bc7c"
+{
+  match t {
+    Leaf => t
+    Node(left, value, right) => Node(mirror(right), value, mirror(left))
+  }
+}
+
+derived in_order by "search/2" spec "ac6ebd5b98dccc4b3c49" ask "a2a8bd3afa8b11a2a06c"
+{
+  match t {
+    Leaf => []
+    Node(left, value, right) => append(in_order(left), value) + in_order(right)
+  }
+}

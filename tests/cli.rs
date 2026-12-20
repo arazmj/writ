@@ -57,7 +57,7 @@ const SPEC: &str = "fn double(x: Int) -> Int\n  example double(2) == 4\n  exampl
 
 #[test]
 fn every_example_is_pinned_and_the_search_bodies_reproduce() {
-    for example in ["tour", "shop", "shop_v2", "shapes", "recursion", "clock", "trip", "text", "gcd"] {
+    for example in ["tour", "shop", "shop_v2", "shapes", "recursion", "clock", "trip", "generic", "text", "gcd"] {
         let run = writ(&["check", &format!("examples/{}.writ", example), "--reproduce"]);
         assert!(run.ok, "{example}:\n{}{}", run.stdout, run.stderr);
         assert!(run.stdout.contains("ok: "), "{example}:\n{}", run.stdout);
@@ -82,6 +82,13 @@ fn the_examples_run() {
     // A program of two files: the root says what it imports from the other.
     let trip = writ(&["run", "examples/trip.writ"]);
     assert_eq!(trip.stdout, "Oslo 08:25 -> Bergen 15:05\n", "{}", trip.stderr);
+    // One tree type and its functions, used here at Text and at Int.
+    let generic = writ(&["run", "examples/generic.writ"]);
+    assert_eq!(generic.stdout, "follow the changes\nchanges the follow\n1\n0\n", "{}", generic.stderr);
+    let show = writ(&["show", "examples/generic.writ"]);
+    assert!(show.stdout.starts_with("type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)\n\nfn first_or<T>(xs: List<T>, default: T) -> T\n"), "{}", show.stdout);
+    let eval = writ(&["eval", "examples/generic.writ", "in_order(mirror(Node(Leaf, [1.5], Node(Leaf, [], Leaf))))"]);
+    assert_eq!(eval.stdout, "[[], [1.5]]\n", "{}", eval.stderr);
 }
 
 #[test]

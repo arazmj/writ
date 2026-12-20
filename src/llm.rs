@@ -90,7 +90,9 @@ Types
   Result<T, E>   Ok(x) or Err(e)
   Dict<K, V>
   Pair<A, B>     Pair(a, b), with .first and .second
-  records and enums declared by the program
+  records and enums declared by the program, which may take type parameters: Tree<T>
+
+A function may have type parameters, as in `fn first_or<T>(xs: List<T>, default: T) -> T`. A value whose type is a type parameter can be passed on, stored and compared with `==`, and nothing else.
 
 There are no implicit conversions: use to_float, round, to_text. `+` adds numbers and joins two Texts or two Lists; `<` compares Int, Float and Text. Text is handled by character, and a character is a Text of length 1. A `match` must cover every case or end with `_ => …`.
 

@@ -40,25 +40,34 @@ fn params_text(params: &[(String, Type)]) -> String {
     params.iter().map(|(n, t)| format!("{}: {}", n, t)).collect::<Vec<_>>().join(", ")
 }
 
+/// `<T, U>`, or nothing where there are no type parameters.
+fn generics_text(generics: &[String]) -> String {
+    match generics {
+        [] => String::new(),
+        _ => format!("<{}>", generics.join(", ")),
+    }
+}
+
 /// A signature with every type alias expanded.
 pub fn signature_text(sig: &FnSig) -> String {
+    let head = format!("fn {}{}({})", sig.name, generics_text(&sig.generics), params_text(&sig.params));
     if sig.ret == Type::Unit {
-        format!("fn {}({})", sig.name, params_text(&sig.params))
+        head
     } else {
-        format!("fn {}({}) -> {}", sig.name, params_text(&sig.params), sig.ret)
+        format!("{} -> {}", head, sig.ret)
     }
 }
 
 /// The definition of a declared type with every type alias expanded.
 pub fn type_def_text(env: &ModuleEnv, name: &str) -> String {
-    let ty = Type::Named(name.to_string());
-    let ctors = env.ctors_of(&ty);
+    let ctors = env.ctors_of(&Type::named(name));
+    let head = format!("type {}{}", name, generics_text(env.type_params.get(name).map_or(&[], Vec::as_slice)));
     match env.types.get(name) {
-        Some(TypeDef::Record) => format!("type {} = {{ {} }}", name, params_text(&ctors[0].fields)),
+        Some(TypeDef::Record) => format!("{} = {{ {} }}", head, params_text(&ctors[0].fields)),
         _ => {
             let cases: Vec<String> = ctors.iter().map(|c| if c.fields.is_empty() { c.name.clone() } else { format!("{}({})", c.name, params_text(&c.fields)) }).collect();
             let lead = if cases.len() == 1 && ctors[0].fields.is_empty() { "| " } else { "" };
-            format!("type {} = {}{}", name, lead, cases.join(" | "))
+            format!("{} = {}{}", head, lead, cases.join(" | "))
         }
     }
 }
@@ -128,7 +137,7 @@ fn grounds<'a>(module: &'a Module, f: &FnDecl, laws: &[&'a LawDecl]) -> (Vec<&'a
 fn types_among<'e>(env: &ModuleEnv, types: impl IntoIterator<Item = Type>, exprs: impl IntoIterator<Item = &'e Expr>) -> BTreeSet<String> {
     let mut roots: Vec<Type> = types.into_iter().collect();
     let built = exprs.into_iter().flat_map(constructors).filter_map(|ctor| env.ctors.get(&ctor)).map(|ctor| ctor.type_name.clone());
-    roots.extend(built.filter(|name| env.types.contains_key(name)).map(Type::Named));
+    roots.extend(built.filter(|name| env.types.contains_key(name)).map(|name| Type::named(&name)));
     env.reachable_types(&roots)
 }
 
@@ -314,5 +323,15 @@ fn total(items: List<Item>) -> Money
         assert_eq!(type_def_text(&env, "Shape"), "type Shape = Circle(radius: Float) | Dot");
         assert_eq!(type_def_text(&env, "One"), "type One = | Only");
         assert_eq!(type_def_text(&env, "P"), "type P = { at: Pair<Int, Int> }");
+    }
+
+    #[test]
+    fn type_parameters_are_part_of_what_is_asked() {
+        let source = "type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)\ntype Both<A, B> = { a: A, b: List<B> }\nfn size<T>(t: Tree<T>) -> Int example size(Leaf) == 0\n";
+        let mut module = parse_module(source).unwrap();
+        let env = check_module(&mut module).unwrap();
+        assert_eq!(type_def_text(&env, "Both"), "type Both<A, B> = { a: A, b: List<B> }");
+        let ask = spec(source, "size").ask_text;
+        assert_eq!(ask, "writ/1\nfn size<T>(t: Tree<T>) -> Int\ntype Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)");
     }
 }

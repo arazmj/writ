@@ -100,7 +100,38 @@ is built the same way: `Percent(10)`, `NoCoupon`. Fields are read with a dot
 
 An alias is another name for a type; the two are interchangeable. Types may
 refer to themselves (`type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)`).
-Declared types cannot take type parameters.
+
+### Type parameters
+
+A record, an enum or a function can be declared for any type of value:
+
+```writ
+type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)
+type Either<L, R> = Left(value: L) | Right(value: R)
+
+fn in_order<T>(t: Tree<T>) -> List<T>
+fn first_or<T>(xs: List<T>, default: T) -> T
+```
+
+Where the declaration is used, each parameter is a type. A type is written
+with its arguments, as in `Tree<Int>` or `Either<Text, List<Int>>`. A
+function is called as any other, and its type parameters are worked out
+from its arguments: `first_or(["a"], "z")` is a `Text`.
+
+Inside the declaration, a type parameter is a type about which nothing is
+known. A value of type `T` can be passed on, returned, put in a list, a
+record or an enum case, and compared with `==` and `!=`. It has no order,
+no arithmetic and no fields.
+
+- A type parameter starts with an upper-case letter. It cannot have the
+  name of a built-in type or of a type that the program declares.
+- An alias takes no type parameters, and neither does a law. A law about
+  generic code is stated for one type:
+  `law twice_is_same(t: Tree<Int>) { mirror(mirror(t)) == t }`.
+- Generic code is tested with `Int` in the place of its type parameters.
+  The generated inputs of its contracts are made that way, `writ diff`
+  compares two versions that way, and the samples shown for a new body are
+  of that type. An `example` can use any type.
 
 Values can be compared with `==` and `!=`, except functions and values that
 hold a function. `<`, `<=`, `>` and `>=` compare `Int`, `Float` and `Text`.
@@ -125,7 +156,7 @@ fn name(param: Type, …) -> ReturnType
 
 Clauses may come in any order and most may be repeated. Several `intent`
 lines are joined with a space. A function without `-> ReturnType` returns
-nothing.
+nothing. Type parameters follow the name: `fn first_or<T>(xs: List<T>, default: T) -> T`.
 
 ### Written and derived
 

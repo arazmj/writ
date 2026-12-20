@@ -51,13 +51,18 @@ pub enum Type {
     Text,
     Unit,
     App(Con, Vec<Type>),
-    /// A record or enum declared in the module. Aliases never appear here.
-    Named(String),
+    /// A record or enum declared in the program, with its type arguments.
+    /// Aliases never appear here.
+    Named(String, Vec<Type>),
     Fn(Vec<Type>, Box<Type>),
     /// An inference variable.
     Var(u32),
     /// A type parameter in the signature of a built-in.
     Gen(u8),
+    /// A type parameter of a declaration, by name. Inside the declaration it
+    /// is a type like no other; where the declaration is used, a type takes
+    /// its place.
+    Param(String),
 }
 
 impl Type {
@@ -77,6 +82,11 @@ impl Type {
         Type::Fn(params, Box::new(ret))
     }
 
+    /// A declared type that takes no type arguments.
+    pub fn named(name: &str) -> Type {
+        Type::Named(name.to_string(), Vec::new())
+    }
+
     pub fn primitive(name: &str) -> Option<Type> {
         Some(match name {
             "Int" => Type::Int,
@@ -91,7 +101,7 @@ impl Type {
     pub fn any(&self, pred: &dyn Fn(&Type) -> bool) -> bool {
         pred(self)
             || match self {
-                Type::App(_, args) => args.iter().any(|a| a.any(pred)),
+                Type::App(_, args) | Type::Named(_, args) => args.iter().any(|a| a.any(pred)),
                 Type::Fn(params, ret) => params.iter().any(|p| p.any(pred)) || ret.any(pred),
                 _ => false,
             }
@@ -106,20 +116,44 @@ impl Type {
         !self.any(&|t| matches!(t, Type::Var(_) | Type::Gen(_)))
     }
 
-    /// Replaces type parameters with the given types.
-    pub fn subst_gen(&self, with: &[Type]) -> Type {
-        match self {
-            Type::Gen(i) => with.get(*i as usize).cloned().unwrap_or_else(|| self.clone()),
-            Type::App(con, args) => Type::App(*con, args.iter().map(|a| a.subst_gen(with)).collect()),
-            Type::Fn(params, ret) => Type::func(params.iter().map(|p| p.subst_gen(with)).collect(), ret.subst_gen(with)),
-            _ => self.clone(),
+    /// The type with each part replaced by what `put` gives for it, where it gives something.
+    fn replace(&self, put: &dyn Fn(&Type) -> Option<Type>) -> Type {
+        let all = |types: &[Type]| types.iter().map(|t| t.replace(put)).collect();
+        match (put(self), self) {
+            (Some(other), _) => other,
+            (None, Type::App(con, args)) => Type::App(*con, all(args)),
+            (None, Type::Named(name, args)) => Type::Named(name.clone(), all(args)),
+            (None, Type::Fn(params, ret)) => Type::func(all(params), ret.replace(put)),
+            (None, _) => self.clone(),
         }
+    }
+
+    /// Replaces the type parameters of a built-in with the given types.
+    pub fn subst_gen(&self, with: &[Type]) -> Type {
+        self.replace(&|t| match t {
+            Type::Gen(i) => with.get(*i as usize).cloned(),
+            _ => None,
+        })
+    }
+
+    /// Replaces the named type parameters of a declaration with the types given for them.
+    pub fn instantiate(&self, with: &[(String, Type)]) -> Type {
+        self.replace(&|t| match t {
+            Type::Param(name) => with.iter().find(|(param, _)| param == name).map(|(_, ty)| ty.clone()),
+            _ => None,
+        })
+    }
+
+    /// The type that generic code is tested at: every type parameter is an Int.
+    pub fn grounded(&self) -> Type {
+        self.replace(&|t| matches!(t, Type::Param(_)).then_some(Type::Int))
     }
 
     /// How deeply type constructors nest: `List<List<Int>>` is 2.
     pub fn depth(&self) -> u32 {
         match self {
             Type::App(_, args) => 1 + args.iter().map(Type::depth).max().unwrap_or(0),
+            Type::Named(_, args) if !args.is_empty() => 1 + args.iter().map(Type::depth).max().unwrap_or(0),
             Type::Fn(params, ret) => 1 + params.iter().map(Type::depth).max().unwrap_or(0).max(ret.depth()),
             _ => 0,
         }
@@ -148,7 +182,12 @@ impl fmt::Display for Type {
                 list(f, args)?;
                 f.write_str(">")
             }
-            Type::Named(name) => f.write_str(name),
+            Type::Named(name, args) if args.is_empty() => f.write_str(name),
+            Type::Named(name, args) => {
+                write!(f, "{}<", name)?;
+                list(f, args)?;
+                f.write_str(">")
+            }
             Type::Fn(params, ret) => {
                 f.write_str("(")?;
                 list(f, params)?;
@@ -156,6 +195,7 @@ impl fmt::Display for Type {
             }
             Type::Var(_) => f.write_str("_"),
             Type::Gen(i) => write!(f, "{}", (b'A' + *i) as char),
+            Type::Param(name) => f.write_str(name),
         }
     }
 }
@@ -232,6 +272,7 @@ impl Subst {
     pub fn resolve(&self, t: &Type) -> Type {
         match self.head(t) {
             Type::App(con, args) => Type::App(con, args.iter().map(|a| self.resolve(a)).collect()),
+            Type::Named(name, args) => Type::Named(name, args.iter().map(|a| self.resolve(a)).collect()),
             Type::Fn(params, ret) => Type::func(params.iter().map(|p| self.resolve(p)).collect(), self.resolve(&ret)),
             other => other,
         }
@@ -240,7 +281,7 @@ impl Subst {
     fn occurs(&self, var: u32, t: &Type) -> bool {
         match self.head(t) {
             Type::Var(v) => v == var,
-            Type::App(_, args) => args.iter().any(|a| self.occurs(var, a)),
+            Type::App(_, args) | Type::Named(_, args) => args.iter().any(|a| self.occurs(var, a)),
             Type::Fn(params, ret) => params.iter().any(|p| self.occurs(var, p)) || self.occurs(var, &ret),
             _ => false,
         }
@@ -262,6 +303,7 @@ impl Subst {
                 true
             }
             (Type::App(c1, a1), Type::App(c2, a2)) => c1 == c2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| self.unify(x, y)),
+            (Type::Named(n1, a1), Type::Named(n2, a2)) => n1 == n2 && a1.len() == a2.len() && a1.iter().zip(a2).all(|(x, y)| self.unify(x, y)),
             (Type::Fn(p1, r1), Type::Fn(p2, r2)) => p1.len() == p2.len() && p1.iter().zip(p2).all(|(x, y)| self.unify(x, y)) && self.unify(r1, r2),
             _ => a == b,
         }
@@ -316,6 +358,25 @@ mod tests {
         assert!(s.unify(&params[1], &Type::func(vec![Type::Int], Type::Text)));
         assert_eq!(s.resolve(&ret), Type::list(Type::Text));
         assert!(!s.unify(&ret, &Type::list(Type::Bool)));
+    }
+
+    #[test]
+    fn declared_types_take_arguments_and_parameters_are_replaced() {
+        let tree = |of: Type| Type::Named("Tree".to_string(), vec![of]);
+        let t = Type::Param("T".to_string());
+        assert_eq!(tree(Type::list(t.clone())).to_string(), "Tree<List<T>>");
+        assert_eq!(Type::named("Item").to_string(), "Item");
+        assert_eq!(tree(t.clone()).instantiate(&[("T".to_string(), Type::Text)]), tree(Type::Text));
+        assert_eq!(Type::func(vec![tree(t.clone())], t.clone()).grounded(), Type::func(vec![tree(Type::Int)], Type::Int));
+        assert_eq!((tree(tree(Type::Int)).depth(), Type::named("Item").depth()), (2, 0));
+        // A parameter is a type like no other: it is itself, and nothing else.
+        let mut s = Subst::default();
+        assert!(s.unify(&t, &t) && !s.unify(&t, &Type::Int) && !s.unify(&t, &Type::Param("U".to_string())));
+        // Arguments unify part by part, and a variable cannot hold itself.
+        let a = s.fresh();
+        assert!(!s.unify(&a, &tree(a.clone())));
+        assert!(s.unify(&tree(a.clone()), &tree(t.clone())) && !s.unify(&tree(a.clone()), &tree(Type::Int)));
+        assert_eq!(s.resolve(&tree(a)), tree(t));
     }
 
     #[test]

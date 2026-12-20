@@ -185,9 +185,25 @@ impl Parser {
         Ok(ImportDecl { names, path, path_span, span: start.to(path_span), target: 0 })
     }
 
+    /// `<T, U>` after the name of a type or a function, if it is there.
+    fn type_params(&mut self) -> PResult<Vec<(String, Span)>> {
+        let mut params = Vec::new();
+        if self.eat(&Tok::Lt) {
+            loop {
+                params.push(self.uident("a type parameter, such as `T`")?);
+                if !self.eat(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Tok::Gt, "to close the type parameters")?;
+        }
+        Ok(params)
+    }
+
     fn type_decl(&mut self) -> PResult<TypeDecl> {
         let start = self.bump().span;
         let (name, name_span) = self.uident("a type name")?;
+        let params = self.type_params()?;
         self.expect(&Tok::Assign, "after the type name")?;
         let body = match self.peek() {
             Tok::LBrace => {
@@ -200,7 +216,7 @@ impl Parser {
             Tok::UIdent(_) if matches!(self.peek_at(1), Tok::LParen | Tok::Pipe) => TypeBody::Enum(self.variants()?),
             _ => TypeBody::Alias(self.type_expr()?),
         };
-        Ok(TypeDecl { name, body, span: start.to(self.prev_span()), name_span })
+        Ok(TypeDecl { name, params, body, span: start.to(self.prev_span()), name_span })
     }
 
     fn field_list(&mut self, end: &Tok) -> PResult<Vec<FieldDecl>> {
@@ -266,10 +282,11 @@ impl Parser {
     fn fn_decl(&mut self) -> PResult<FnDecl> {
         let start = self.bump().span;
         let (name, name_span) = self.ident("a function name")?;
+        let generics = self.type_params()?;
         let params = self.params()?;
         let ret = if self.eat(&Tok::Arrow) { Some(self.type_expr()?) } else { None };
-        let mut f =
-            FnDecl { name, params, ret, uses: Vec::new(), calls: Vec::new(), intent: None, requires: Vec::new(), ensures: Vec::new(), examples: Vec::new(), body: None, span: start, name_span };
+        let (uses, calls, requires, ensures, examples) = (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut f = FnDecl { name, generics, params, ret, uses, calls, intent: None, requires, ensures, examples, body: None, span: start, name_span };
         loop {
             match self.peek() {
                 Tok::Uses => {
@@ -319,6 +336,9 @@ impl Parser {
     fn law_decl(&mut self) -> PResult<LawDecl> {
         let start = self.bump().span;
         let (name, name_span) = self.ident("a law name")?;
+        if self.at(&Tok::Lt) {
+            return Err(self.unexpected("a law takes no type parameters").note("state it for one type, as in `law name(xs: List<Int>) { … }`"));
+        }
         let params = self.params()?;
         let mut requires = Vec::new();
         while self.eat(&Tok::Requires) {
@@ -971,6 +991,21 @@ law total_is_additive(a: List<Item>, b: List<Item>) {
         assert_eq!(main.uses[0].0, "io");
         assert_eq!(m.laws().count(), 1);
         assert!(matches!(m.types().nth(3).unwrap().body, TypeBody::Enum(ref v) if v.len() == 2));
+    }
+
+    #[test]
+    fn parses_type_parameters() {
+        let src = "type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)\ntype Both<A, B> = { a: A, b: B }\n\
+                   fn first_or<T>(xs: List<T>, default: T) -> T { unwrap_or(first(xs), default) }\nfn swap<A, B>(p: Pair<A, B>) -> Pair<B, A>\n  example swap(Pair(1, \"a\")) == Pair(\"a\", 1)\n";
+        let m = parse_module(src).unwrap_or_else(|d| panic!("{}", d.render(src, "test")));
+        let types: Vec<String> = m.types().map(crate::printer::type_decl).collect();
+        assert_eq!(types, ["type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)", "type Both<A, B> = { a: A, b: B }"]);
+        let fns: Vec<String> = m.fns().map(crate::printer::fn_signature).collect();
+        assert_eq!(fns, ["fn first_or<T>(xs: List<T>, default: T) -> T", "fn swap<A, B>(p: Pair<A, B>) -> Pair<B, A>"]);
+        assert!(parse_module("fn f<t>(x: Int) -> Int { x }").unwrap_err().msg.contains("expected a type parameter, such as `T`"));
+        assert!(parse_module("fn f<>(x: Int) -> Int { x }").is_err());
+        let e = parse_module("law l<T>(x: T) { x == x }").unwrap_err();
+        assert!(e.msg.contains("a law takes no type parameters") && e.notes[0].contains("state it for one type"), "{e:?}");
     }
 
     #[test]

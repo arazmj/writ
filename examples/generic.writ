@@ -1,0 +1,55 @@
+// Types and functions that work for values of any type.
+//
+//     writ run examples/generic.writ
+//
+// `Tree<T>` is a tree of values of some type T, and the functions below are
+// written once, for every T. Inside such a function nothing is known about
+// a T. A value of it can be handed on, stored and compared with `==`, and
+// that is all. So there is little a body could do, and the search engine
+// needs few examples to find the one that is meant.
+//
+// The examples may use any type. Contracts and laws are checked with Int in
+// the place of T.
+
+type Tree<T> = Leaf | Node(left: Tree<T>, value: T, right: Tree<T>)
+
+fn first_or<T>(xs: List<T>, default: T) -> T
+  intent "The first element, or the default when the list is empty."
+  example first_or([4, 5], 0) == 4
+  example first_or([], 7) == 7
+  example first_or(["a"], "z") == "a"
+
+fn count_of<T>(xs: List<T>, x: T) -> Int
+  intent "How many elements of the list equal x."
+  example count_of([1, 2, 1], 1) == 2
+  example count_of(["a"], "b") == 0
+
+// The examples of a body that calls itself build on one another: the two
+// sides of each tree are examples too.
+fn mirror<T>(t: Tree<T>) -> Tree<T>
+  intent "The tree with left and right swapped, all the way down."
+  example mirror(Leaf) == Leaf
+  example mirror(Node(Leaf, 1, Leaf)) == Node(Leaf, 1, Leaf)
+  example mirror(Node(Node(Leaf, 1, Leaf), 2, Leaf)) == Node(Leaf, 2, Node(Leaf, 1, Leaf))
+  example mirror(Node(Node(Node(Leaf, 1, Leaf), 2, Leaf), 3, Leaf)) == Node(Leaf, 3, Node(Leaf, 2, Node(Leaf, 1, Leaf)))
+
+fn in_order<T>(t: Tree<T>) -> List<T>
+  intent "The values of the tree, from left to right."
+  example in_order(Leaf) == []
+  example in_order(Node(Leaf, 1, Leaf)) == [1]
+  example in_order(Node(Node(Leaf, 1, Leaf), 2, Leaf)) == [1, 2]
+  example in_order(Node(Node(Leaf, 1, Leaf), 2, Node(Leaf, 3, Leaf))) == [1, 2, 3]
+  example in_order(Node(Leaf, 3, Leaf)) == [3]
+
+// A law is stated for one type. This one holds the two functions to each other.
+law a_mirror_reads_backwards(t: Tree<Int>) {
+  in_order(mirror(t)) == reverse(in_order(t))
+}
+
+fn main() uses io {
+  let words = Node(Node(Leaf, "follow", Leaf), "the", Node(Leaf, "changes", Leaf))
+  print(join(in_order(words), " "))
+  print(join(in_order(mirror(words)), " "))
+  print(count_of(in_order(words), "the"))
+  print(first_or(in_order(Leaf), 0))
+}

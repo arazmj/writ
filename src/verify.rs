@@ -193,7 +193,7 @@ pub fn verify_fn(env: &ModuleEnv, prog: &Program, f: &FnDecl, limits: Limits) ->
     if !sig.effects.is_empty() {
         return Ok(checked);
     }
-    let Some(Inputs { cases, all }) = inputs(env, prog, &f.name, &sig.params, &f.requires, &Pool::of_fn(f), limits) else {
+    let Some(Inputs { cases, all }) = inputs(env, prog, &f.name, &sig.grounded(), &f.requires, &Pool::of_fn(f), limits) else {
         return Ok(checked);
     };
     checked.generated = cases.len();
@@ -220,7 +220,7 @@ pub fn verify_fn(env: &ModuleEnv, prog: &Program, f: &FnDecl, limits: Limits) ->
 /// `requires` clauses: all there are, or a generated sample.
 pub fn valid_inputs(env: &ModuleEnv, prog: &Program, f: &FnDecl, limits: Limits) -> Vec<Vec<Value>> {
     let sig = &env.fns[&f.name];
-    let Some(Inputs { cases, .. }) = inputs(env, prog, &f.name, &sig.params, &f.requires, &Pool::of_fn(f), limits) else {
+    let Some(Inputs { cases, .. }) = inputs(env, prog, &f.name, &sig.grounded(), &f.requires, &Pool::of_fn(f), limits) else {
         return Vec::new();
     };
     let mut it = Interp::new(prog);
@@ -339,6 +339,17 @@ mod tests {
         assert!(err.starts_with("law `div` cannot be evaluated\n    for a = 0, b = 0: division by zero"), "{err}");
         assert!(verify("law div(a: Int, b: Int) { b == 0 || a / b * b + a % b == a }", "div").is_ok());
         assert!(verify("law reverse_twice(xs: List<Text>) { reverse(reverse(xs)) == xs }", "reverse_twice").is_ok());
+    }
+
+    #[test]
+    fn generic_code_is_tested_with_ints_for_its_type_parameters() {
+        let checked = verify("fn first_or<T>(xs: List<T>, default: T) -> T ensures contains(xs, result) || result == default { unwrap_or(first(xs), default) }", "first_or").unwrap();
+        assert!(checked.cases > 20 && checked.cases == checked.generated && !checked.all, "{checked:?}");
+        let err = verify("fn last_or<T>(xs: List<T>, default: T) -> T ensures first(xs) == Some(result) || result == default { unwrap_or(last(xs), default) }", "last_or").unwrap_err();
+        assert!(err.starts_with("`last_or` breaks `ensures first(xs) == Some(result) || result == default`\n    last_or(["), "{err}");
+        // A law is stated for a type, and a generic function is used in it at that type.
+        let boxed = "type Box<T> = { value: T }\nfn unbox<T>(b: Box<T>) -> T { b.value }\nlaw boxed(x: Text, b: Box<Bool>) { unbox(Box(x)) == x && unbox(Box(b)) == b }";
+        assert_eq!(verify(boxed, "boxed").unwrap().cases, 200);
     }
 
     #[test]

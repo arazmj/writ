@@ -281,6 +281,8 @@ pub enum TypeBody {
 #[derive(Clone, Debug, PartialEq)]
 pub struct TypeDecl {
     pub name: String,
+    /// Its type parameters: `T` in `type Tree<T> = …`.
+    pub params: Vec<(String, Span)>,
     pub body: TypeBody,
     pub span: Span,
     pub name_span: Span,
@@ -289,6 +291,8 @@ pub struct TypeDecl {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FnDecl {
     pub name: String,
+    /// Its type parameters: `T` in `fn first<T>(xs: List<T>) -> Option<T>`.
+    pub generics: Vec<(String, Span)>,
     pub params: Vec<Param>,
     pub ret: Option<TypeExpr>,
     /// Effects the function may perform.
