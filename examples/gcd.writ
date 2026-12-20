@@ -22,8 +22,13 @@ fn gcd(a: Int, b: Int) -> Int
   example gcd(100, 75) == 25
   example gcd(7, 7) == 7
 
-law gcd_is_symmetric(a: Int, b: Int) {
-  a <= 0 || b <= 0 || gcd(a, b) == gcd(b, a)
+// A law may say which inputs it is about. This one names few enough for the
+// compiler to try every pair, so it holds on all 10,000 of them: a proof for
+// that range, not a sample.
+law gcd_is_symmetric(a: Int, b: Int)
+  requires a >= 1 && a <= 100 && b >= 1 && b <= 100
+{
+  gcd(a, b) == gcd(b, a)
 }
 
 fn main() uses io {

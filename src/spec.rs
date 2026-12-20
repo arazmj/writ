@@ -71,7 +71,8 @@ pub fn laws_about<'a>(module: &'a Module, name: &str) -> Vec<&'a LawDecl> {
 
 /// A law on one line, with every type alias expanded.
 pub fn law_text(env: &ModuleEnv, law: &LawDecl) -> String {
-    format!("law {}({}) {{ {} }}", law.name, params_text(&env.laws[&law.name].params), expr_flat(law.body.peel()))
+    let requires: String = law.requires.iter().map(|e| format!(" requires {}", expr_flat(e))).collect();
+    format!("law {}({}){} {{ {} }}", law.name, params_text(&env.laws[&law.name].params), requires, expr_flat(law.body.peel()))
 }
 
 /// A function on one line, with every type alias expanded.

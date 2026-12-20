@@ -251,10 +251,12 @@ A body, written or derived, is accepted when all of the following hold.
 
 1. It type-checks. For a derived body that includes purity and confinement.
 2. Every `example` evaluates to `true`.
-3. Up to 200 inputs are generated (`--cases` changes the number). On each
-   one that satisfies `requires`, the function returns without a fault and
-   every `ensures` holds.
-4. Each law that mentions the function holds on its own generated inputs.
+3. On each input that satisfies `requires`, the function returns without a
+   fault and every `ensures` holds. The inputs are all there are when that
+   is at most 10,000, and up to 200 generated ones otherwise (`--exhaustive`
+   and `--cases` change the two numbers).
+4. Each law that mentions the function holds on its inputs, chosen the same
+   way.
 
 A *fault* is anything that stops evaluation: division by zero, integer
 overflow, an index out of range, a broken `requires` of a function it calls,
@@ -275,6 +277,17 @@ generated at all because one of them is a function, the report says that the
 contract rests on the examples alone. A derived function in that position
 with no example is an error: any body would pass.
 
+**Every input, where there are few.** A function over an enum has as many
+inputs as the enum has values, and a function with
+`requires n >= 1 && n <= 3999` has 3,999. When the parameter types are
+finite (`Bool`, enums and records of finite things, `Option`, `Result` and
+`Pair` of them) or are numbers that `requires` visibly confines to a range,
+and no more than 10,000 combinations result, the compiler does not sample:
+it runs them all, in order. The report then says `checked on all 3,999
+inputs it accepts`, and for those inputs the contract is not tested but
+proved, by exhaustion. Laws take `requires` clauses for the same reason: a
+law about numbers from 1 to 100 can be checked on every pair of them.
+
 **Generated inputs** are deterministic. The generator is seeded by the name
 of the function or law, so the same declaration is always tested on the same
 inputs. Sizes grow from empty to a dozen elements. Integers are mostly small,
@@ -283,11 +296,11 @@ function's own clauses, and their neighbours, are mixed in, because the
 interesting inputs of a function that mentions `100` are near 100. Values of
 declared types are built from their constructors.
 
-Verification is testing, not proof. It is good at rejecting wrong bodies and
-it cannot certify a right one. The design accepts that, for two reasons. It
-keeps the cost of a spec at "write a few examples and a property", which is
-what makes the language usable. And the alternative on offer is not proof; it
-is unread code.
+Beyond those small domains, verification is testing, not proof. It is good
+at rejecting wrong bodies and it cannot certify a right one. The design
+accepts that, for two reasons. It keeps the cost of a spec at "write a few
+examples and a property", which is what makes the language usable. And the
+alternative on offer is not proof; it is unread code.
 
 ## 6. The search engine
 
@@ -467,7 +480,9 @@ toward stating properties, which is where a reviewer's attention belongs.
   the same in both versions is run in both on the same generated inputs, and
   differing results are shown with their inputs. This includes functions
   whose source did not change but which call something that did; they are
-  listed as *affected*.
+  listed as *affected*. When both versions have few enough inputs to try
+  them all, they are, and `identical on all 101 inputs` then says that the
+  two versions are the same function.
 
 `--fail-on capability,weaker,behaviour` turns any of the three into a failing
 exit status, so a repository can require a human decision for exactly the
@@ -486,7 +501,7 @@ changes that deserve one.
 | --- | --- |
 | The parser, the type checker, the interpreter and the verifier | Under 7,500 lines with their tests. This is the trusted core. |
 | Your spec | A body is exactly as right as the checks force it to be. |
-| Sampling | Contracts and laws are checked on generated inputs, not proved. |
+| Sampling | Except where every input is tried, contracts and laws are checked on generated inputs, not proved. |
 
 ## 10. Other designs that were considered
 
@@ -552,9 +567,10 @@ rather than trusted, and the diff is defined on meaning.
   tail-call elimination. A value nested millions of levels deep can exhaust
   its stack. A back end that emits Rust or JavaScript from the checked
   program is straightforward, since bodies are small pure expressions.
-- **Stronger evidence.** Exhaustive checking over small domains, and an SMT
-  back end for contracts over integers, would turn some sampled checks into
-  proofs without changing the language.
+- **Stronger evidence.** Small domains are checked exhaustively. An SMT back
+  end for contracts over unbounded numbers would turn more sampled checks
+  into proofs without changing the language. Bounds are read off `requires`
+  only for parameters that are numbers, not for numbers inside records.
 - **Search.** Accumulators would extend its reach. So would working out
   what a body that calls itself returns on smaller inputs, instead of having
   to be shown. `--budget` and `--cases` change what the search sees, so a

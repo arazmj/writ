@@ -2,7 +2,7 @@
 // Each body below was derived by the compiler and is re-verified on every build.
 writ_lock 1
 
-derived gcd by "llm:claude-haiku-4.5" spec "e0c324a1cefcdbeb211f" ask "c167b1765ad10e16297f"
+derived gcd by "llm:claude-haiku-4.5" spec "b584ca379d49d59323db" ask "c167b1765ad10e16297f"
 {
   if a % b == 0 { b } else { gcd(b, a % b) }
 }

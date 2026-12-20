@@ -189,6 +189,24 @@ fn a_command_can_be_the_model_and_its_answer_is_pinned() {
 }
 
 #[test]
+fn every_input_is_checked_where_there_are_few() {
+    let dir = Scratch::new("all");
+    dir.write(
+        "p.writ",
+        "fn half(p: Int) -> Int\n  requires p >= 0 && p <= 100\n  ensures result * 2 <= p\n{\n  p / 2\n}\n\nlaw halves(p: Int)\n  requires p >= 0 && p <= 100\n{\n  half(p) + half(p) <= p\n}\n",
+    );
+    let build = writ_in(&dir.0, &["build", "p.writ"], &[]);
+    assert!(build.ok, "{}", build.stderr);
+    assert_eq!(build.stdout, "  written  half\n                   (checked on all 101 inputs it accepts)\n  law      halves  holds on all 101 inputs\nok: 1 function (0 derived), 1 law; checked 0 examples and 202 generated inputs (all there are for 1 function and 1 law)\n");
+    // With the limit below their number, the inputs are sampled.
+    let sampled = writ_in(&dir.0, &["build", "p.writ", "--exhaustive", "100"], &[]);
+    assert!(sampled.ok && !sampled.stdout.contains("all") && sampled.stdout.contains("  law      halves  holds on "), "{}{}", sampled.stdout, sampled.stderr);
+    assert!(writ_in(&dir.0, &["build", "p.writ", "--exhaustive"], &[]).stderr.contains("--exhaustive needs a number"));
+    // The listing shows a law's `requires` where the law is.
+    assert!(writ_in(&dir.0, &["show", "p.writ"], &[]).stdout.ends_with("law halves(p: Int)\n  requires p >= 0 && p <= 100\n{\n  half(p) + half(p) <= p\n}\n"));
+}
+
+#[test]
 fn diff_against_a_git_revision() {
     let dir = Scratch::new("git");
     let git = |args: &[&str]| {

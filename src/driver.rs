@@ -14,7 +14,7 @@ use crate::lexer::{lex, Tok};
 use crate::llm::{self, Oracle, Usage};
 use crate::lock::{Entry, Lock};
 use crate::parser::{normalize_body, parse_expr, parse_module};
-use crate::printer::{body_pretty, expr_flat, fn_clauses, fn_signature, law_signature, type_decl};
+use crate::printer::{body_pretty, expr_flat, fn_clauses, fn_signature, law_clauses, law_signature, type_decl};
 use crate::search::{self, Budget, Searcher, Step};
 use crate::spec::spec_of;
 use crate::value::{Env, Value};
@@ -85,6 +85,16 @@ pub enum Origin {
     Derived,
 }
 
+/// How a law fared.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LawReport {
+    pub name: String,
+    /// The inputs it was checked on.
+    pub cases: usize,
+    /// True when those are all the inputs there are.
+    pub all: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnReport {
     pub name: String,
@@ -105,7 +115,7 @@ pub struct FnReport {
 pub struct Report {
     pub fns: Vec<FnReport>,
     /// Each law and the number of inputs it was checked on.
-    pub laws: Vec<(String, usize)>,
+    pub laws: Vec<LawReport>,
     pub warnings: Vec<String>,
     /// Candidates the search engine evaluated.
     pub searched: u64,
@@ -551,7 +561,7 @@ impl<'a> Build<'a> {
             }
         }
         let mut found = Vec::new();
-        for args in valid_inputs(self.env, program, f, Limits { cases: 60, ..self.opts.limits }) {
+        for args in valid_inputs(self.env, program, f, self.opts.limits.sample(60)) {
             it.set_fuel(self.opts.limits.fuel);
             let call = call_text(&f.name, &args);
             let familiar = !shown.insert(shape(&args));
@@ -687,7 +697,13 @@ fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Opti
             continue;
         }
         match verify_law(&env, &program, law, build.opts.limits) {
-            Ok(cases) => build.report.laws.push((law.name.clone(), cases)),
+            Ok(checked) => {
+                if checked.cases == 0 {
+                    let why = if checked.all { "no input satisfies".to_string() } else { format!("none of the {} generated inputs satisfies", checked.generated) };
+                    build.report.warnings.push(format!("law `{}` was not checked: {} its `requires`", law.name, why));
+                }
+                build.report.laws.push(LawReport { name: law.name.clone(), cases: checked.cases, all: checked.all });
+            }
             Err(failure) => errors.push(build.failure(law.name_span, &failure)),
         }
     }
@@ -702,9 +718,10 @@ fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Opti
     // A contract that no generated input exercised has only been checked by the examples.
     for (f, checked) in module.fns().filter(|f| env.fns[&f.name].effects.is_empty()).filter_map(|f| Some((f, report.fns.iter().find(|r| r.name == f.name)?.checked))) {
         if checked.cases == 0 && !(f.requires.is_empty() && f.ensures.is_empty()) {
-            let why = match checked.generated {
-                0 => "it takes a function, and functions cannot be generated".to_string(),
-                n => format!("none of the {} generated inputs satisfies its `requires`", n),
+            let why = match (checked.generated, checked.all) {
+                (_, true) => "no input satisfies its `requires`".to_string(),
+                (0, false) => "it takes a function, and functions cannot be generated".to_string(),
+                (n, false) => format!("none of the {} generated inputs satisfies its `requires`", n),
             };
             report.warnings.push(format!("the contract of `{}` was checked on its examples only: {}", f.name, why));
         }
@@ -740,7 +757,12 @@ pub fn show(built: &Built) -> String {
         }
         match decl {
             Decl::Type(t) => out.push_str(&format!("{}\n", type_decl(t))),
-            Decl::Law(l) => out.push_str(&format!("{} {{\n{}\n}}\n", law_signature(l), body_pretty(&l.body, 2))),
+            Decl::Law(l) => {
+                let clauses = law_clauses(l);
+                out.push_str(&law_signature(l));
+                clauses.iter().for_each(|clause| out.push_str(&format!("\n  {}", clause)));
+                out.push_str(&format!("{}{{\n{}\n}}\n", if clauses.is_empty() { " " } else { "\n" }, body_pretty(&l.body, 2)));
+            }
             Decl::Fn(f) => {
                 out.push_str(&fn_signature(f));
                 out.push('\n');
@@ -827,7 +849,7 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
         assert_eq!(body(&b, "total"), "sum(map(items, line_total))");
         assert_eq!(body(&b, "names"), "join(map(items, item => item.name), \", \")");
         assert_eq!(origin(&b, "main"), Origin::Written);
-        assert_eq!(b.report.laws, vec![("total_of_one".to_string(), 200)]);
+        assert_eq!(b.report.laws, vec![LawReport { name: "total_of_one".to_string(), cases: 200, all: false }]);
         assert!(b.report.warnings.is_empty(), "{:?}", b.report.warnings);
         // A new body comes with what it does on inputs the spec never mentions.
         let samples = &b.report.fns.iter().find(|f| f.name == "line_total").unwrap().samples;
@@ -1038,6 +1060,35 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
         assert_eq!(b.lock.render("test.writ"), old);
         // A fresh build derives them with the engine at hand.
         assert_eq!(built(SHOP, Some(&old), &mut Options { fresh: true, ..opts() }).lock.render("test.writ"), lock);
+    }
+
+    #[test]
+    fn what_has_few_inputs_is_checked_on_all_of_them() {
+        let source = "type Light = Red | Amber | Green\n\
+                      fn go(l: Light) -> Bool example go(Green) example !go(Red) example !go(Amber)\n\
+                      fn percent(p: Int) -> Int requires p >= 0 && p <= 100 ensures result >= 0 { p * 3 }\n\
+                      fn open(n: Int) -> Int requires n >= 0 { n }\n\
+                      law never_on_red(l: Light) { l != Red || !go(l) }\n\
+                      law tripled(p: Int) requires p >= 0 && p <= 100 { percent(p) % 3 == 0 }\n\
+                      law sampled(n: Int) requires n >= 0 { open(n) == n }\n";
+        let b = built(source, None, &mut opts());
+        let checked = |name: &str| b.report.fns.iter().find(|f| f.name == name).unwrap().checked;
+        assert_eq!((checked("go").cases, checked("go").all), (3, true));
+        assert_eq!((checked("percent").cases, checked("percent").all), (101, true));
+        assert!(!checked("open").all);
+        let laws: Vec<(&str, usize, bool)> = b.report.laws.iter().map(|law| (law.name.as_str(), law.cases, law.all)).collect();
+        assert_eq!(laws[..2], [("never_on_red", 3, true), ("tripled", 101, true)]);
+        assert!(laws[2].1 > 20 && laws[2].1 < 200 && !laws[2].2, "{laws:?}");
+        // With the limit at zero everything is sampled, as before.
+        let sampled = built(source, None, &mut Options { limits: Limits { exhaustive: 0, ..Limits::default() }, ..opts() });
+        assert!(sampled.report.fns.iter().all(|f| !f.checked.all) && sampled.report.laws.iter().all(|law| !law.all));
+
+        // A `match` needs an example for each case, and the error names the ones it lacks.
+        let err = error("type Light = Red | Amber | Green\nfn go(l: Light) -> Bool example go(Green) example !go(Red)", None, &mut opts());
+        assert!(err.contains("no example shows what it returns for `Amber`, and a `match` needs one for each case"), "{err}");
+        // A law whose `requires` lets nothing in has not been checked, and the report says so.
+        let b = built("fn f(x: Int) -> Int { x }\nlaw never(x: Int) requires x > 5 && x < 5 { f(x) == 0 }\nlaw rarely(xs: List<Int>) requires length(xs) == 40 { f(1) == 0 }", None, &mut opts());
+        assert_eq!(b.report.warnings, ["law `never` was not checked: no input satisfies its `requires`", "law `rarely` was not checked: none of the 200 generated inputs satisfies its `requires`"]);
     }
 
     #[test]

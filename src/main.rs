@@ -31,6 +31,8 @@ options:
   --fresh        derive the search engine's bodies again, whatever the lock file holds
   --loose        accept a body even when the spec leaves the choice between different ones open
   --cases <n>    generated inputs per function and per law (default 200)
+  --exhaustive <n>  check every input of a function or law that has at most
+                 n of them, instead of generated ones (default 10000; 0 for never)
   --budget <n>   candidates the search engine may try per function (default 400000)
 ";
 
@@ -43,14 +45,27 @@ struct Args {
     fresh: bool,
     loose: bool,
     cases: Option<usize>,
+    exhaustive: Option<usize>,
     budget: Option<u64>,
     git: Option<String>,
     fail_on: Vec<String>,
 }
 
 fn parse_args(args: Vec<String>) -> Result<Args, String> {
-    let mut out =
-        Args { positional: Vec::new(), program_args: Vec::new(), llm: false, frozen: false, reproduce: false, fresh: false, loose: false, cases: None, budget: None, git: None, fail_on: Vec::new() };
+    let mut out = Args {
+        positional: Vec::new(),
+        program_args: Vec::new(),
+        llm: false,
+        frozen: false,
+        reproduce: false,
+        fresh: false,
+        loose: false,
+        cases: None,
+        exhaustive: None,
+        budget: None,
+        git: None,
+        fail_on: Vec::new(),
+    };
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut number = |name: &str| -> Result<u64, String> { args.next().and_then(|v| v.parse().ok()).filter(|n| *n > 0).ok_or_else(|| format!("{} needs a positive number", name)) };
@@ -64,6 +79,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
             "--fresh" => out.fresh = true,
             "--loose" => out.loose = true,
             "--cases" => out.cases = Some(number("--cases")? as usize),
+            "--exhaustive" => out.exhaustive = Some(args.next().and_then(|v| v.parse().ok()).ok_or("--exhaustive needs a number")?),
             "--budget" => out.budget = Some(number("--budget")?),
             "--git" => out.git = Some(args.next().ok_or("--git needs a revision, such as HEAD or main")?),
             "--fail-on" => {
@@ -86,6 +102,9 @@ fn options(args: &Args) -> Result<Options, String> {
     let mut opts = Options { frozen: args.frozen, reproduce: args.reproduce, fresh: args.fresh, loose: args.loose, ..Options::default() };
     if let Some(cases) = args.cases {
         opts.limits.cases = cases;
+    }
+    if let Some(exhaustive) = args.exhaustive {
+        opts.limits.exhaustive = exhaustive;
     }
     if let Some(budget) = args.budget {
         opts.budget.evals = budget;
@@ -168,7 +187,7 @@ fn clip(text: &str, width: usize) -> String {
 
 fn render_report(report: &Report) -> String {
     let mut out = String::new();
-    let name_width = report.fns.iter().map(|f| f.name.len()).chain(report.laws.iter().map(|(n, _)| n.len())).max().unwrap_or(0);
+    let name_width = report.fns.iter().map(|f| f.name.len()).chain(report.laws.iter().map(|law| law.name.len())).max().unwrap_or(0);
     let engine_width = report.fns.iter().map(|f| f.engine.len()).max().unwrap_or(0);
     for f in &report.fns {
         let origin = match f.origin {
@@ -183,6 +202,10 @@ fn render_report(report: &Report) -> String {
         for note in &f.notes {
             out.push_str(&format!("  {:<8} {:<nw$}  ({})\n", "", "", clip(note, 100), nw = name_width));
         }
+        // Checked on every input there is, which is more than a sample can say.
+        if f.checked.all && f.checked.cases > 0 {
+            out.push_str(&format!("  {:<8} {:<nw$}  (checked on all {} it accepts)\n", "", "", plural(f.checked.cases, "input"), nw = name_width));
+        }
         // What a new body does on inputs the spec does not mention.
         let joined = f.samples.join("; ");
         let lines = if joined.len() <= 90 { vec![joined] } else { f.samples.clone() };
@@ -190,15 +213,16 @@ fn render_report(report: &Report) -> String {
             out.push_str(&format!("  {:<8} {:<nw$}  so {}\n", "", "", sample, nw = name_width));
         }
     }
-    for (name, cases) in &report.laws {
-        out.push_str(&format!("  {:<8} {:<nw$}  holds on {}\n", "law", name, plural(*cases, "input"), nw = name_width));
+    for law in &report.laws {
+        let all = if law.all { "all " } else { "" };
+        out.push_str(&format!("  {:<8} {:<nw$}  holds on {}{}\n", "law", law.name, all, plural(law.cases, "input"), nw = name_width));
     }
     for warning in &report.warnings {
         out.push_str(&format!("warning: {}\n", warning));
     }
     let derived = report.fns.iter().filter(|f| f.origin != Origin::Written).count();
     let examples: usize = report.fns.iter().map(|f| f.checked.examples).sum();
-    let cases: usize = report.fns.iter().map(|f| f.checked.cases).sum::<usize>() + report.laws.iter().map(|(_, n)| n).sum::<usize>();
+    let cases: usize = report.fns.iter().map(|f| f.checked.cases).sum::<usize>() + report.laws.iter().map(|law| law.cases).sum::<usize>();
     out.push_str(&format!(
         "ok: {} ({} derived), {}; checked {} and {}",
         plural(report.fns.len(), "function"),
@@ -207,6 +231,12 @@ fn render_report(report: &Report) -> String {
         plural(examples, "example"),
         plural(cases, "generated input")
     ));
+    // Where a function or a law has few enough inputs, those were all of them.
+    let complete = [(report.fns.iter().filter(|f| f.checked.all && f.checked.cases > 0).count(), "function"), (report.laws.iter().filter(|law| law.all && law.cases > 0).count(), "law")];
+    let complete: Vec<String> = complete.into_iter().filter(|(count, _)| *count > 0).map(|(count, word)| plural(count, word)).collect();
+    if !complete.is_empty() {
+        out.push_str(&format!(" (all there are for {})", complete.join(" and ")));
+    }
     if report.searched > 0 {
         out.push_str(&format!("; search tried {}", plural(report.searched as usize, "candidate")));
     }

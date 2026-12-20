@@ -254,6 +254,75 @@ impl<'a> Gen<'a> {
     }
 }
 
+/// Every value of a type, when there are at most `limit` of them. Numbers,
+/// texts and collections have no end, and neither has a type that contains
+/// itself.
+fn every_value(env: &ModuleEnv, prog: &Program, ty: &Type, limit: usize, inside: &mut Vec<String>) -> Option<Vec<Value>> {
+    // Every way to fill a list of fields, the first field varying slowest.
+    fn every_tuple(env: &ModuleEnv, prog: &Program, types: &[Type], limit: usize, inside: &mut Vec<String>) -> Option<Vec<Vec<Value>>> {
+        let mut tuples: Vec<Vec<Value>> = vec![Vec::new()];
+        for ty in types {
+            let values = every_value(env, prog, ty, limit, inside)?;
+            if tuples.len().checked_mul(values.len())? > limit {
+                return None;
+            }
+            tuples = tuples.iter().flat_map(|tuple| values.iter().map(move |v| tuple.iter().cloned().chain([v.clone()]).collect())).collect();
+        }
+        Some(tuples)
+    }
+    let values = match ty {
+        Type::Unit => vec![Value::Unit],
+        Type::Bool => vec![Value::Bool(false), Value::Bool(true)],
+        Type::App(Con::Option, args) => std::iter::once(Value::none()).chain(every_value(env, prog, &args[0], limit, inside)?.into_iter().map(Value::some)).collect(),
+        Type::App(Con::Result, args) => {
+            let ok = every_value(env, prog, &args[0], limit, inside)?.into_iter().map(Value::ok);
+            ok.chain(every_value(env, prog, &args[1], limit, inside)?.into_iter().map(Value::err)).collect()
+        }
+        Type::App(Con::Pair, args) => every_tuple(env, prog, args, limit, inside)?.into_iter().map(|mut pair| Value::pair(pair.remove(0), pair.remove(0))).collect(),
+        Type::Named(name) => {
+            if inside.contains(name) {
+                return None;
+            }
+            inside.push(name.clone());
+            let mut values = Vec::new();
+            for ctor in env.ctors_of(ty) {
+                let types: Vec<Type> = env.ctor_fields(ctor, ty).into_iter().map(|(_, t)| t).collect();
+                let info = prog.ctors.get(&ctor.name)?;
+                values.extend(every_tuple(env, prog, &types, limit, inside)?.into_iter().map(|fields| Value::data(info.clone(), fields)));
+                if values.len() > limit {
+                    return None;
+                }
+            }
+            inside.pop();
+            values
+        }
+        _ => return None,
+    };
+    (values.len() <= limit).then_some(values)
+}
+
+/// Every argument list for the parameters, in order, when there are at most
+/// `limit` of them. An Int parameter counts as finite when `bounds` confines it.
+pub fn every_case(env: &ModuleEnv, prog: &Program, params: &[(String, Type)], bounds: &BTreeMap<String, (i64, i64)>, limit: usize) -> Option<Vec<Vec<Value>>> {
+    let mut cases: Vec<Vec<Value>> = vec![Vec::new()];
+    for (name, ty) in params {
+        let values: Vec<Value> = match (ty, bounds.get(name)) {
+            (Type::Int, Some((lo, hi))) => {
+                if (*hi as i128 - *lo as i128 + 1) > limit as i128 {
+                    return None;
+                }
+                (*lo..=*hi).map(Value::Int).collect()
+            }
+            _ => every_value(env, prog, ty, limit, &mut Vec::new())?,
+        };
+        if cases.len().checked_mul(values.len())? > limit {
+            return None;
+        }
+        cases = cases.iter().flat_map(|case| values.iter().map(move |v| case.iter().cloned().chain([v.clone()]).collect())).collect();
+    }
+    Some(cases)
+}
+
 /// Up to `count` distinct argument lists for the parameters, smallest first.
 /// `None` when some parameter has a type that cannot be generated.
 pub fn generate_cases(env: &ModuleEnv, prog: &Program, name: &str, params: &[(String, Type)], pool: &Pool, count: usize) -> Option<Vec<Vec<Value>>> {

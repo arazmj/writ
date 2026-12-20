@@ -280,11 +280,15 @@ impl Parser {
         let start = self.bump().span;
         let (name, name_span) = self.ident("a law name")?;
         let params = self.params()?;
+        let mut requires = Vec::new();
+        while self.eat(&Tok::Requires) {
+            requires.push(self.expr()?);
+        }
         if !self.at(&Tok::LBrace) {
-            return Err(self.unexpected("expected `{` to start the law"));
+            return Err(self.unexpected("expected `{` to start the law").note("a law is `law name(params) { property }`, with `requires` clauses before the brace if it holds only for some inputs"));
         }
         let body = self.block()?;
-        Ok(LawDecl { name, params, body, span: start.to(self.prev_span()), name_span })
+        Ok(LawDecl { name, params, requires, body, span: start.to(self.prev_span()), name_span })
     }
 
     // ---- types ----------------------------------------------------------

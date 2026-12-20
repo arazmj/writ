@@ -110,8 +110,8 @@ A derived function
 | Clause | Meaning | When it is checked |
 | --- | --- | --- |
 | `example e` | `e` is a `Bool` expression that must be true. Usually `f(args) == value`; any expression works, such as `is_valid("x")` or `!is_valid("")`. | Every build. |
-| `requires e` | A condition on the parameters. Calling the function when it is false is an error in the caller. | Every call, at run time and during verification. Generated test inputs that do not satisfy it are skipped. |
-| `ensures e` | A condition on the parameters and `result`. | On every generated input during verification, and on every call at run time. |
+| `requires e` | A condition on the parameters. Calling the function when it is false is an error in the caller. | Every call, at run time and during verification. Test inputs that do not satisfy it are skipped. |
+| `ensures e` | A condition on the parameters and `result`. | On every test input during verification (a sample, or every input there is), and on every call at run time. |
 | `intent "…"` | Prose. Guides the derivation engines and the reader. | Never. It is not a check. |
 | `calls f, g` | The functions a derived body may use. Only for derived functions. | When a derived body is type-checked. |
 | `uses io, fs` | The effects the function performs. | Type checking. |
@@ -127,12 +127,36 @@ law subtotal_adds_up(a: List<Item>, b: List<Item>) {
 ```
 
 A law is a `Bool` expression that must hold for all values of its parameters.
-It is checked on generated inputs. A law is a check on every function it
-mentions: a body derived for any of them must make the law hold, and the law
-is part of their specs.
+A law is a check on every function it mentions: a body derived for any of
+them must make the law hold, and the law is part of their specs.
 
-A law has no `requires`. To restrict it, write the condition into the
-expression: `!valid(x) || property(x)`.
+A law may have `requires` clauses. It then says nothing about inputs that
+break them:
+
+```writ
+law gcd_is_symmetric(a: Int, b: Int)
+  requires a >= 1 && a <= 100 && b >= 1 && b <= 100
+{
+  gcd(a, b) == gcd(b, a)
+}
+```
+
+### A sample, or every input
+
+Contracts and laws are checked on inputs the compiler makes up: 200 of them
+by default. When there are at most 10,000 possible inputs, it uses all of
+them instead, and the report says so (`holds on all 10,000 inputs`). The
+inputs of a function or a law can be counted when every parameter is
+
+- a `Bool`, or an enum or record made of such types, or an `Option`,
+  `Result` or `Pair` of them; or
+- an `Int` that `requires` confines on both sides, in a form the compiler
+  can read: `n >= 1`, `n < 100`, `0 <= n`, `n == 7`, alone or joined by
+  `&&`. Other conditions in `requires` still apply; they filter.
+
+Texts, floats, lists and dictionaries have no end, and neither has a type
+that contains itself. `--exhaustive <n>` changes the limit, and `0` turns
+this off.
 
 ### Effects
 
@@ -381,6 +405,7 @@ writ prompt <file> <fn>       print what the model engine would be asked for <fn
 | `--fresh` | Derive the search engine's bodies again, whatever the lock file holds. Model-derived bodies stay pinned. |
 | `--loose` | Accept a body even when the spec leaves a choice between different ones; warn instead. |
 | `--cases <n>` | Generated inputs per function and per law. Default 200. |
+| `--exhaustive <n>` | Check every input of a function or law that has at most `n` of them. Default 10,000; `0` for never. |
 | `--budget <n>` | Candidates the search engine may try per function. Default 400,000. |
 | `--fail-on <list>` | With `diff`: exit with an error if the change includes any of `capability`, `weaker`, `behaviour`. |
 

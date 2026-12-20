@@ -11,10 +11,11 @@ use crate::check::ModuleEnv;
 use crate::driver::{build, references, Built, Options};
 use crate::gen::{generate_cases, Pool};
 use crate::interp::Interp;
-use crate::printer::{body_pretty, expr_flat, fn_clauses, law_signature, text_literal};
+use crate::printer::{body_pretty, fn_clauses, law_flat, text_literal};
 use crate::spec::{signature_text, type_def_text};
 use crate::types::Type;
 use crate::value::Value;
+use crate::verify::inputs;
 use crate::verify::{call_text, Limits};
 use std::collections::BTreeSet;
 
@@ -123,12 +124,30 @@ fn only_in<'a>(these: &'a [String], those: &[String]) -> Vec<&'a String> {
 }
 
 enum Behaviour {
-    Same(usize),
-    Differs { total: usize, differing: usize, witnesses: Vec<String>, narrowed: usize, widened: usize },
+    /// The inputs compared, and whether they were all there are.
+    Same(usize, bool),
+    Differs {
+        total: usize,
+        differing: usize,
+        witnesses: Vec<String>,
+        narrowed: usize,
+        widened: usize,
+        all: bool,
+    },
     NotCompared(String),
 }
 
-/// Runs both versions of a function on the same generated inputs.
+/// "all 12 inputs" when nothing was left out, "200 generated inputs" for a sample.
+fn inputs_text(count: usize, all: bool) -> String {
+    if all {
+        format!("all {}", plural(count, "input"))
+    } else {
+        plural(count, "generated input")
+    }
+}
+
+/// Runs both versions of a function on the same inputs: on every input
+/// there is when both versions have few enough, on generated ones otherwise.
 fn compare_behaviour(old: &Built, new: &Built, old_f: &FnDecl, new_f: &FnDecl, changes: &Pool, limits: Limits) -> Behaviour {
     let (old_sig, new_sig) = (&old.env.fns[&old_f.name], &new.env.fns[&new_f.name]);
     if !old_sig.effects.is_empty() || !new_sig.effects.is_empty() {
@@ -145,8 +164,20 @@ fn compare_behaviour(old: &Built, new: &Built, old_f: &FnDecl, new_f: &FnDecl, c
     let mut pool = Pool::of_fn(new_f);
     pool.merge(&Pool::of_fn(old_f));
     pool.merge(changes);
-    let Some(cases) = generate_cases(&new.env, &new.program, &new_f.name, &new_sig.params, &pool, limits.cases) else {
-        return Behaviour::NotCompared("it takes a function, and functions cannot be generated".to_string());
+    let every = |built: &Built, f: &FnDecl, sig: &crate::check::FnSig| inputs(&built.env, &built.program, &f.name, &sig.params, &f.requires, &pool, limits).filter(|found| found.all);
+    let (cases, all) = match (every(new, new_f, new_sig), every(old, old_f, old_sig)) {
+        // Few enough inputs on both sides to try them all: nothing is left to chance.
+        (Some(after), Some(before)) => {
+            let mut cases = after.cases;
+            cases.extend(before.cases);
+            cases.sort();
+            cases.dedup();
+            (cases, true)
+        }
+        _ => match generate_cases(&new.env, &new.program, &new_f.name, &new_sig.params, &pool, limits.cases) {
+            Some(cases) => (cases, false),
+            None => return Behaviour::NotCompared("it takes a function, and functions cannot be generated".to_string()),
+        },
     };
     let (mut old_it, mut new_it) = (Interp::new(&old.program), Interp::new(&new.program));
     let outcome = |it: &mut Interp, name: &str, args: &[Value]| -> Option<Result<Value, String>> {
@@ -179,12 +210,12 @@ fn compare_behaviour(old: &Built, new: &Built, old_f: &FnDecl, new_f: &FnDecl, c
         }
     }
     if differing == 0 && narrowed == 0 && widened == 0 {
-        return Behaviour::Same(total);
+        return Behaviour::Same(total, all);
     }
     // The shortest witnesses are the easiest to read.
     witnesses.sort_by_key(|w| w.chars().count());
     witnesses.truncate(2);
-    Behaviour::Differs { total, differing, witnesses, narrowed, widened }
+    Behaviour::Differs { total, differing, witnesses, narrowed, widened, all }
 }
 
 /// Compares two versions of a module.
@@ -310,10 +341,10 @@ pub fn diff(old: Side, new: Side, limits: Limits) -> Result<DiffReport, String> 
             out.push_str(&format!("    {}\n", line));
         }
         match compare_behaviour(o, n, old_f, new_f, &changes, limits) {
-            Behaviour::Same(total) => out.push_str(&format!("    behaviour: identical on {}\n", plural(total, "generated input"))),
+            Behaviour::Same(total, all) => out.push_str(&format!("    behaviour: identical on {}\n", inputs_text(total, all))),
             Behaviour::NotCompared(why) => out.push_str(&format!("    behaviour: not compared ({})\n", why)),
-            Behaviour::Differs { total, differing, witnesses, narrowed, widened } => {
-                out.push_str(&behaviour_lines(total, differing, &witnesses, narrowed, widened, ""));
+            Behaviour::Differs { total, differing, witnesses, narrowed, widened, all } => {
+                out.push_str(&behaviour_lines(total, differing, &witnesses, narrowed, widened, all, ""));
                 if differing > 0 {
                     risks.behaviour.push(new_f.name.clone());
                 }
@@ -340,7 +371,7 @@ pub fn diff(old: Side, new: Side, limits: Limits) -> Result<DiffReport, String> 
     let refs = references(&n.module, &n.env);
     for (old_f, new_f) in later {
         match compare_behaviour(o, n, old_f, new_f, &changes, limits) {
-            Behaviour::Differs { total, differing, witnesses, narrowed, widened } => {
+            Behaviour::Differs { total, differing, witnesses, narrowed, widened, all } => {
                 let mut reach: BTreeSet<String> = BTreeSet::new();
                 let mut todo: Vec<String> = refs[&new_f.name].iter().cloned().collect();
                 while let Some(name) = todo.pop() {
@@ -351,7 +382,7 @@ pub fn diff(old: Side, new: Side, limits: Limits) -> Result<DiffReport, String> 
                 let through: Vec<String> = reach.iter().filter(|r| touched.contains(*r) && **r != new_f.name).cloned().collect();
                 let via = if through.is_empty() { String::new() } else { format!(", through {}", through.join(", ")) };
                 let mut out = format!("affected  {}    (source unchanged)\n", signature_text(&n.env.fns[&new_f.name]));
-                out.push_str(&behaviour_lines(total, differing, &witnesses, narrowed, widened, &via));
+                out.push_str(&behaviour_lines(total, differing, &witnesses, narrowed, widened, all, &via));
                 if differing > 0 {
                     risks.behaviour.push(new_f.name.clone());
                 }
@@ -365,7 +396,7 @@ pub fn diff(old: Side, new: Side, limits: Limits) -> Result<DiffReport, String> 
     }
 
     // Laws.
-    let law_text = |l: &LawDecl| format!("{} {{ {} }}", law_signature(l), expr_flat(l.body.peel()));
+    let law_text = law_flat;
     for law in n.module.laws() {
         match o.module.laws().find(|l| l.name == law.name) {
             Some(before) if law_text(before) == law_text(law) => unchanged.2 += 1,
@@ -409,21 +440,22 @@ pub fn diff(old: Side, new: Side, limits: Limits) -> Result<DiffReport, String> 
     Ok(DiffReport { text, risks, changed })
 }
 
-fn behaviour_lines(total: usize, differing: usize, witnesses: &[String], narrowed: usize, widened: usize, via: &str) -> String {
+fn behaviour_lines(total: usize, differing: usize, witnesses: &[String], narrowed: usize, widened: usize, all: bool, via: &str) -> String {
     let mut out = String::new();
+    let some = |count: usize| plural(count, if all { "input" } else { "generated input" });
     if differing > 0 {
-        out.push_str(&format!("    behaviour: differs on {} of {}{}\n", differing, plural(total, "generated input"), via));
+        out.push_str(&format!("    behaviour: differs on {} of {}{}\n", differing, inputs_text(total, all), via));
         for w in witnesses {
             out.push_str(&format!("        {}\n", clip(w, 200)));
         }
     } else {
-        out.push_str(&format!("    behaviour: identical on {} accepted by both\n", plural(total, "generated input")));
+        out.push_str(&format!("    behaviour: identical on {} accepted by both\n", inputs_text(total, all)));
     }
     if narrowed > 0 {
-        out.push_str(&format!("    domain: {} accepted before are now rejected by `requires`\n", plural(narrowed, "generated input")));
+        out.push_str(&format!("    domain: {} accepted before are now rejected by `requires`\n", some(narrowed)));
     }
     if widened > 0 {
-        out.push_str(&format!("    domain: {} rejected before are now accepted\n", plural(widened, "generated input")));
+        out.push_str(&format!("    domain: {} rejected before are now accepted\n", some(widened)));
     }
     out
 }
@@ -551,6 +583,26 @@ law empty_is_free(x: Int) { total([]) == 0 }
         // A name that now stands for another type is a change, used or not.
         let report = run("type Count = Int", "type Count = Text");
         assert!(report.changed && report.text.contains("changed   type Count = Text\n       was type Count = Int\n"), "{}", report.text);
+    }
+
+    #[test]
+    fn few_inputs_are_compared_one_by_one() {
+        let old = "fn tier(p: Int) -> Text requires p >= 0 && p <= 100 { if p >= 50 { \"high\" } else { \"low\" } }";
+        // Written differently, the same on every input: that is a proof, not a sample.
+        let report = run(old, &old.replace("p >= 50", "p > 49"));
+        assert!(report.text.contains("    behaviour: identical on all 101 inputs\n"), "{}", report.text);
+        assert_eq!(report.risks, Risks::default());
+        // A moved boundary is counted exactly.
+        let report = run(old, &old.replace("p >= 50", "p >= 60"));
+        assert!(report.text.contains("    behaviour: differs on 10 of all 101 inputs\n        tier(50): \"high\" → \"low\"\n"), "{}", report.text);
+        // So is a narrowed domain.
+        let report = run(old, &old.replace("p <= 100", "p <= 90"));
+        assert!(report.text.contains("    behaviour: identical on all 91 inputs accepted by both\n    domain: 10 inputs accepted before are now rejected by `requires`\n"), "{}", report.text);
+        assert_eq!(report.risks.weakened, ["tier gains a `requires`", "tier rejects inputs it used to accept"], "{}", report.text);
+        // A law's `requires` is part of the law.
+        let law = "fn f(x: Int) -> Int { x }\nlaw small(x: Int) requires x >= 0 && x <= 9 { f(x) < 10 }";
+        let report = run(law, &law.replace("x <= 9", "x <= 5"));
+        assert!(report.text.contains("changed   law small(x: Int) requires x >= 0 && x <= 5 { f(x) < 10 }\n       was law small(x: Int) requires x >= 0 && x <= 9 { f(x) < 10 }\n"), "{}", report.text);
     }
 
     #[test]

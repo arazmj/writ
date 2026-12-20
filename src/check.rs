@@ -484,6 +484,9 @@ fn check_fn(env: &ModuleEnv, f: &mut FnDecl, errors: &mut Vec<Diag>) {
 
 fn check_law(env: &ModuleEnv, law: &mut LawDecl, errors: &mut Vec<Diag>) {
     let params: Vec<(Rc<str>, Type)> = env.laws[&law.name].params.iter().map(|(n, t)| (Rc::from(n.as_str()), t.clone())).collect();
+    for e in &mut law.requires {
+        check_clause(env, &params, e, "a `requires` clause", errors);
+    }
     check_clause(env, &params, &mut law.body, "a law", errors);
 }
 

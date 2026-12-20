@@ -446,6 +446,17 @@ pub fn law_signature(l: &LawDecl) -> String {
     format!("law {}({})", l.name, params(&l.params))
 }
 
+/// The `requires` clauses of a law, one per line of a listing.
+pub fn law_clauses(l: &LawDecl) -> Vec<String> {
+    l.requires.iter().map(|e| format!("requires {}", expr_flat(e))).collect()
+}
+
+/// A law on one line.
+pub fn law_flat(l: &LawDecl) -> String {
+    let parts = [law_signature(l)].into_iter().chain(law_clauses(l)).collect::<Vec<_>>().join(" ");
+    format!("{} {{ {} }}", parts, expr_flat(l.body.peel()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1243,6 +1243,8 @@ pub struct Searcher<'a> {
     split_tried: bool,
     /// Parts of example inputs for which no example says what the function returns.
     missed: BTreeSet<Vec<Value>>,
+    /// Cases of the parameter a `match` would split on that no example shows.
+    unshown: Vec<String>,
 }
 
 impl<'a> Searcher<'a> {
@@ -1270,7 +1272,7 @@ impl<'a> Searcher<'a> {
         }
         // A few generated inputs: `ensures` must hold on them, and they tell apart
         // candidates that the examples alone cannot.
-        let generated = valid_inputs(env, prog, f, Limits { cases: 120, ..limits });
+        let generated = valid_inputs(env, prog, f, limits.sample(120));
         for args in &generated {
             if worlds.len() >= MIN_WORLDS {
                 break;
@@ -1322,6 +1324,7 @@ impl<'a> Searcher<'a> {
             result_name: Rc::from("result"),
             split_tried: false,
             missed: BTreeSet::new(),
+            unshown: Vec::new(),
         };
         searcher.restart(prog);
         searcher
@@ -1544,12 +1547,14 @@ impl<'a> Searcher<'a> {
         let mut cases: Vec<CaseAnswers> = Vec::new();
         // Half of what is left, so that a failed split leaves room to keep searching.
         let reserve = self.budget / 2;
+        // A case no example shows cannot be derived: anything would do.
+        let shown = |name: &str| self.worlds.iter().any(|w| w.expected.is_some() && matches!(&w.args[index], Value::Data(d) if d.ctor.name == name));
+        self.unshown = env.ctors_of(ty).iter().filter(|ctor| !shown(&ctor.name)).map(|ctor| ctor.name.clone()).collect();
+        if !self.unshown.is_empty() {
+            return Vec::new();
+        }
         for ctor in env.ctors_of(ty) {
             let subset: Vec<usize> = (0..self.worlds.len()).filter(|w| matches!(&self.worlds[*w].args[index], Value::Data(d) if d.ctor.name == ctor.name)).collect();
-            // A case no example shows cannot be derived: anything would do.
-            if !subset.iter().any(|w| self.worlds[*w].expected.is_some()) {
-                return Vec::new();
-            }
             let worlds: Vec<World> = subset.iter().map(|w| self.worlds[*w].clone()).collect();
             let setup = Setup::new(env, prog, self.f, &worlds, true, &self.setup.known);
             let var = |name: &str, ty: &Type, vals: Vec<Option<Value>>| Term::plain(Rc::new(Expr::var(name)), ty.clone(), VAR_COST, Rc::new(vals), false, false);
@@ -1627,9 +1632,13 @@ impl<'a> Searcher<'a> {
         // The shortest to read of the results a body that calls itself would have needed.
         let mut missed: Vec<String> = self.missed.iter().map(|args| call_text(&self.f.name, args)).collect();
         missed.sort_by_key(|call| (call.len(), call.clone()));
-        let missing = match missed.first() {
-            Some(call) => format!("; no example says what `{}` is, which a body that calls itself on the parts of its input would need", call),
-            None => String::new(),
+        let missing = match (missed.first(), self.unshown.as_slice()) {
+            (_, [first, rest @ ..]) => {
+                let cases = rest.iter().fold(format!("`{}`", first), |list, case| format!("{}, `{}`", list, case));
+                format!("; no example shows what it returns for {}, and a `match` needs one for each case", cases)
+            }
+            (Some(call), []) => format!("; no example says what `{}` is, which a body that calls itself on the parts of its input would need", call),
+            (None, []) => String::new(),
         };
         format!("no simple body fits {} ({} candidates tried; {}){}", what, self.evals(), limit, missing)
     }

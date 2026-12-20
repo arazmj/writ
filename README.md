@@ -136,6 +136,13 @@ The same happens when a spec leaves a boundary open. Given `!positive(0)`,
 `!positive(-5)` and `positive(100)` as examples, the compiler notices that
 `x > 0` and `x > 1` both pass, and asks about `positive(1)`.
 
+Contracts and laws are checked on generated inputs, 200 of them by default.
+Where a function or a law has few enough inputs, the compiler tries them all
+instead. `roman` in [`examples/text.writ`](examples/text.writ) requires
+`n >= 1 && n <= 3999`, and its line in the report ends with
+`(checked on all 3,999 inputs it accepts)`. For those inputs that is a proof,
+not a sample.
+
 ## Reviewing a change
 
 [`examples/shop_v2.writ`](examples/shop_v2.writ) is the same module after the
@@ -305,8 +312,10 @@ the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
 - Programs are single files. There are no imports, no user-defined generics
   and no type invariants yet.
 - It is interpreted. There is no native or JavaScript back end.
-- Verification is testing, not proof: examples, plus contracts and laws on
-  200 generated inputs per function. It finds most wrong bodies; it cannot
+- Verification is testing, except where a function or a law has at most
+  10,000 possible inputs (enums, Bools, numbers that `requires` confines to
+  a range): those are all tried. Everywhere else, contracts and laws are
+  checked on 200 generated inputs, which finds most wrong bodies and cannot
   promise the absence of one.
 - The search engine only finds small bodies, and a weak spec gets a body that
   fits the weak spec. The build stops when it finds a second body of similar

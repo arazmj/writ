@@ -8,24 +8,95 @@
 use crate::ast::*;
 use crate::check::ModuleEnv;
 use crate::diag::Span;
-use crate::gen::{generate_cases, Pool};
+use crate::gen::{every_case, generate_cases, Pool};
 use crate::interp::{Fault, Interp, Program};
 use crate::printer::expr_flat;
+use crate::types::Type;
 use crate::value::{Env, Value};
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
-    /// Generated inputs per function and per law.
+    /// Generated inputs per function and per law, where they are sampled.
     pub cases: usize,
     /// Evaluation steps allowed per input.
     pub fuel: u64,
+    /// A function or law with at most this many possible inputs is checked on
+    /// every one of them instead of on a sample.
+    pub exhaustive: usize,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { cases: 200, fuel: 1_000_000 }
+        Limits { cases: 200, fuel: 1_000_000, exhaustive: 10_000 }
     }
+}
+
+impl Limits {
+    /// The same limits for drawing a handful of inputs to look at, where
+    /// checking is not the point: at most `cases` of them, sampled or not.
+    pub fn sample(self, cases: usize) -> Limits {
+        Limits { cases, exhaustive: self.exhaustive.min(cases), ..self }
+    }
+}
+
+/// The inputs a function or a law is checked on.
+pub struct Inputs {
+    pub cases: Vec<Vec<Value>>,
+    /// True when these are all the inputs the parameters allow, not a sample.
+    pub all: bool,
+}
+
+/// The range that `requires` clauses confine each Int parameter to, where
+/// they do so in plain sight: `n >= 1 && n <= 3999`, one bound on each side.
+fn int_bounds(params: &[(String, Type)], requires: &[Expr]) -> BTreeMap<String, (i64, i64)> {
+    fn conjuncts<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) {
+        match &e.peel().kind {
+            ExprKind::Binary { op: BinOp::And, lhs, rhs } => {
+                conjuncts(lhs, out);
+                conjuncts(rhs, out);
+            }
+            _ => out.push(e.peel()),
+        }
+    }
+    let mut ranges: BTreeMap<&str, (Option<i64>, Option<i64>)> = BTreeMap::new();
+    let mut clauses = Vec::new();
+    requires.iter().for_each(|e| conjuncts(e, &mut clauses));
+    for clause in clauses {
+        let ExprKind::Binary { op, lhs, rhs } = &clause.kind else { continue };
+        // `n >= 1` and `1 <= n` say the same.
+        let (name, op, bound) = match (&lhs.peel().kind, &rhs.peel().kind) {
+            (ExprKind::Var(name), ExprKind::Int(bound)) => (name, *op, *bound),
+            (ExprKind::Int(bound), ExprKind::Var(name)) => (name, op.mirrored(), *bound),
+            _ => continue,
+        };
+        let Some((param, _)) = params.iter().find(|(param, ty)| param == name && *ty == Type::Int) else { continue };
+        let (lo, hi) = ranges.entry(param).or_default();
+        let (at_least, at_most) = match op {
+            BinOp::Ge => (Some(bound), None),
+            BinOp::Gt => (bound.checked_add(1), None),
+            BinOp::Le => (None, Some(bound)),
+            BinOp::Lt => (None, bound.checked_sub(1)),
+            BinOp::Eq => (Some(bound), Some(bound)),
+            _ => continue,
+        };
+        *lo = at_least.map(|n| lo.map_or(n, |old| old.max(n))).or(*lo);
+        *hi = at_most.map(|n| hi.map_or(n, |old| old.min(n))).or(*hi);
+    }
+    ranges.into_iter().filter_map(|(name, range)| Some((name.to_string(), (range.0?, range.1?)))).collect()
+}
+
+/// Every input, when the types of the parameters and the bounds that
+/// `requires` puts on Int parameters leave at most `limits.exhaustive` of
+/// them; a generated sample otherwise. `None` when a parameter is a function.
+pub fn inputs(env: &ModuleEnv, prog: &Program, name: &str, params: &[(String, Type)], requires: &[Expr], pool: &Pool, limits: Limits) -> Option<Inputs> {
+    if !params.is_empty() {
+        if let Some(cases) = every_case(env, prog, params, &int_bounds(params, requires), limits.exhaustive) {
+            return Some(Inputs { cases, all: true });
+        }
+    }
+    generate_cases(env, prog, name, params, pool, limits.cases).map(|cases| Inputs { cases, all: false })
 }
 
 /// A check that did not hold.
@@ -58,10 +129,13 @@ impl Failure {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Checked {
     pub examples: usize,
-    /// Generated inputs that satisfied `requires` and were run.
+    /// Inputs that satisfied `requires` and were run.
     pub cases: usize,
-    /// Generated inputs in total.
+    /// Inputs tried in total.
     pub generated: usize,
+    /// True when those were all the inputs the parameters allow, not a
+    /// sample: what was checked holds for every input there is.
+    pub all: bool,
 }
 
 /// `name(arg, …)` as source text.
@@ -119,10 +193,11 @@ pub fn verify_fn(env: &ModuleEnv, prog: &Program, f: &FnDecl, limits: Limits) ->
     if !sig.effects.is_empty() {
         return Ok(checked);
     }
-    let Some(cases) = generate_cases(env, prog, &f.name, &sig.params, &Pool::of_fn(f), limits.cases) else {
+    let Some(Inputs { cases, all }) = inputs(env, prog, &f.name, &sig.params, &f.requires, &Pool::of_fn(f), limits) else {
         return Ok(checked);
     };
     checked.generated = cases.len();
+    checked.all = all;
     let mut it = Interp::new(prog);
     for args in cases {
         it.set_fuel(limits.fuel);
@@ -141,10 +216,11 @@ pub fn verify_fn(env: &ModuleEnv, prog: &Program, f: &FnDecl, limits: Limits) ->
     Ok(checked)
 }
 
-/// Generated inputs of a function that satisfy its `requires` clauses.
+/// The inputs of a function that it is checked on and that satisfy its
+/// `requires` clauses: all there are, or a generated sample.
 pub fn valid_inputs(env: &ModuleEnv, prog: &Program, f: &FnDecl, limits: Limits) -> Vec<Vec<Value>> {
     let sig = &env.fns[&f.name];
-    let Some(cases) = generate_cases(env, prog, &f.name, &sig.params, &Pool::of_fn(f), limits.cases) else {
+    let Some(Inputs { cases, .. }) = inputs(env, prog, &f.name, &sig.params, &f.requires, &Pool::of_fn(f), limits) else {
         return Vec::new();
     };
     let mut it = Interp::new(prog);
@@ -157,27 +233,39 @@ pub fn valid_inputs(env: &ModuleEnv, prog: &Program, f: &FnDecl, limits: Limits)
         .collect()
 }
 
-/// Checks a law on generated inputs; returns how many it was checked on.
-pub fn verify_law(env: &ModuleEnv, prog: &Program, law: &LawDecl, limits: Limits) -> Result<usize, Failure> {
+/// Checks a law on every input its `requires` clauses accept: all there are,
+/// or a generated sample.
+pub fn verify_law(env: &ModuleEnv, prog: &Program, law: &LawDecl, limits: Limits) -> Result<Checked, Failure> {
     let sig = &env.laws[&law.name];
     let mut pool = Pool::default();
-    pool.harvest(&law.body);
-    let Some(cases) = generate_cases(env, prog, &law.name, &sig.params, &pool, limits.cases) else {
+    law.requires.iter().chain([&law.body]).for_each(|e| pool.harvest(e));
+    let Some(Inputs { cases, all }) = inputs(env, prog, &law.name, &sig.params, &law.requires, &pool, limits) else {
         return Err(Failure::new(format!("law `{}` cannot be checked", law.name), vec!["one of its parameters is a function, and functions cannot be generated".to_string()]));
     };
+    let mut checked = Checked { generated: cases.len(), all, ..Checked::default() };
     let names: Vec<Rc<str>> = sig.params.iter().map(|(n, _)| Rc::from(n.as_str())).collect();
     let mut it = Interp::new(prog);
-    for args in &cases {
-        it.set_fuel(limits.fuel);
+    'cases: for args in &cases {
         let scope = names.iter().zip(args).fold(Env::empty(), |env, (n, v)| env.bind(n, v.clone()));
         let bindings = || names.iter().zip(args).map(|(n, v)| format!("{} = {}", n, v.literal())).collect::<Vec<_>>().join(", ");
+        // A law says nothing about the inputs its `requires` rules out.
+        for clause in &law.requires {
+            it.set_fuel(limits.fuel);
+            match it.eval(clause, &scope) {
+                Ok(Value::Bool(true)) => {}
+                Ok(_) => continue 'cases,
+                Err(fault) => return Err(Failure::new(format!("a `requires` clause of law `{}` cannot be evaluated", law.name), vec![format!("for {}: {}", bindings(), fault)])),
+            }
+        }
+        checked.cases += 1;
+        it.set_fuel(limits.fuel);
         match it.eval(&law.body, &scope) {
             Ok(Value::Bool(true)) => {}
             Ok(_) => return Err(Failure::new(format!("law `{}` does not hold", law.name), vec![format!("counterexample: {}", bindings())])),
             Err(fault) => return Err(Failure::new(format!("law `{}` cannot be evaluated", law.name), vec![format!("for {}: {}", bindings(), fault)])),
         }
     }
-    Ok(cases.len())
+    Ok(checked)
 }
 
 #[cfg(test)]
@@ -195,7 +283,7 @@ mod tests {
             Some(f) => verify_fn(&env, &prog, f, Limits::default()).map_err(|f| f.render()),
             None => {
                 let law = module.laws().find(|l| l.name == name).unwrap();
-                verify_law(&env, &prog, law, Limits::default()).map(|n| Checked { cases: n, ..Checked::default() }).map_err(|f| f.render())
+                verify_law(&env, &prog, law, Limits::default()).map_err(|f| f.render())
             }
         }
     }
@@ -251,5 +339,47 @@ mod tests {
         assert!(err.starts_with("law `div` cannot be evaluated\n    for a = 0, b = 0: division by zero"), "{err}");
         assert!(verify("law div(a: Int, b: Int) { b == 0 || a / b * b + a % b == a }", "div").is_ok());
         assert!(verify("law reverse_twice(xs: List<Text>) { reverse(reverse(xs)) == xs }", "reverse_twice").is_ok());
+    }
+
+    #[test]
+    fn few_enough_inputs_are_all_checked() {
+        // 1234 is the one input that breaks the contract. Nothing in the spec
+        // points at it, so a sample of 200 passes; all 5001 inputs do not.
+        let src = "fn keep(n: Int) -> Int requires n >= 0 && n <= 5000 ensures result * result != 1522756 { n }";
+        let mut module = parse_module(src).unwrap();
+        let env = check_module(&mut module).unwrap();
+        let prog = Program::from_module(&module, &env);
+        let keep = module.find_fn("keep").unwrap();
+        let sampled = verify_fn(&env, &prog, keep, Limits { exhaustive: 0, ..Limits::default() }).unwrap();
+        assert!(!sampled.all && sampled.cases <= 200, "{sampled:?}");
+        let err = verify_fn(&env, &prog, keep, Limits::default()).unwrap_err().render();
+        assert_eq!(err, "`keep` breaks `ensures result * result != 1522756`\n    keep(1234) returned 1234");
+
+        // Bounds are read off `requires` in either spelling; anything else in it filters.
+        let checked = verify("fn f(a: Int, b: Bool) -> Int requires 1 <= a && a < 11 requires a % 2 == 0 { a }", "f").unwrap();
+        assert_eq!((checked.generated, checked.cases, checked.all), (20, 10, true));
+        // Finite types need no bounds. A type that holds a number, or itself, has no end.
+        let types = "type Light = Red | Amber | Green\ntype Pair2 = { a: Light, b: Option<Bool> }\ntype Chain = End | Link(rest: Chain)\n";
+        let all = |decl: &str, name: &str| verify(&format!("{types}{decl}"), name).unwrap();
+        assert_eq!((all("fn f(p: Pair2) -> Int { 1 }", "f").cases, all("fn f(p: Pair2) -> Int { 1 }", "f").all), (9, true));
+        assert!(!all("fn f(c: Chain) -> Int { 1 }", "f").all);
+        assert!(!all("fn f(n: Int) -> Int requires n >= 0 { 1 }", "f").all);
+        assert!(!all("fn f(n: Int) -> Int requires n >= 0 && n <= 10001 { 1 }", "f").all);
+        assert!(!all("fn f(xs: List<Bool>) -> Int { 1 }", "f").all);
+    }
+
+    #[test]
+    fn a_law_holds_for_the_inputs_its_requires_lets_in() {
+        // Without `requires` the law would be asked about b == 0.
+        let law = "law div(a: Int, b: Int) requires b != 0 { a / b * b + a % b == a }";
+        let checked = verify(law, "div").unwrap();
+        assert!(checked.cases > 100 && checked.cases < checked.generated && !checked.all, "{checked:?}");
+        // With bounds on every parameter it is checked on all of them.
+        let checked = verify("law add_commutes(a: Int, b: Int) requires a >= -20 && a <= 20 && b >= -20 && b <= 20 { a + b == b + a }", "add_commutes").unwrap();
+        assert_eq!((checked.cases, checked.all), (41 * 41, true));
+        let err = verify("law small(a: Int) requires a >= 0 && a <= 3000 { a * a != 2999 * 2999 }", "small").unwrap_err();
+        assert_eq!(err, "law `small` does not hold\n    counterexample: a = 2999");
+        let err = verify("law bad(a: Int) requires 10 / a > 1 { a > 0 }", "bad").unwrap_err();
+        assert!(err.starts_with("a `requires` clause of law `bad` cannot be evaluated\n    for a = 0: division by zero"), "{err}");
     }
 }

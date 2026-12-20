@@ -71,6 +71,17 @@ impl BinOp {
     pub fn is_comparison(self) -> bool {
         self.prec() == 3
     }
+
+    /// The operator that says the same with its operands exchanged: `a < b` is `b > a`.
+    pub fn mirrored(self) -> BinOp {
+        match self {
+            BinOp::Lt => BinOp::Gt,
+            BinOp::Le => BinOp::Ge,
+            BinOp::Gt => BinOp::Lt,
+            BinOp::Ge => BinOp::Le,
+            other => other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -304,6 +315,8 @@ impl FnDecl {
 pub struct LawDecl {
     pub name: String,
     pub params: Vec<Param>,
+    /// What the inputs must satisfy for the law to say anything about them.
+    pub requires: Vec<Expr>,
     pub body: Expr,
     pub span: Span,
     pub name_span: Span,
@@ -510,7 +523,14 @@ impl FnDecl {
 impl LawDecl {
     /// The functions the law is about.
     pub fn references(&self) -> Vec<String> {
-        free_names(&self.body, &self.params.iter().map(|p| p.name.as_str()).collect::<Vec<_>>())
+        let params: Vec<&str> = self.params.iter().map(|p| p.name.as_str()).collect();
+        let mut names: Vec<String> = Vec::new();
+        for name in self.requires.iter().chain([&self.body]).flat_map(|e| free_names(e, &params)) {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        names
     }
 }
 
