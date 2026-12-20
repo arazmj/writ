@@ -1,0 +1,55 @@
+// A first tour of Writ. Build and run it with:
+//
+//     writ run examples/tour.writ
+//
+// None of the functions below has a body, except `main`. Each says what it
+// must do: a signature, perhaps an intent, and checks. The compiler searches
+// for the simplest body that passes the checks and pins it in tour.writ.lock.
+
+// Examples are checks. Two of them are enough to tell doubling from squaring.
+fn double(x: Int) -> Int
+  example double(2) == 4
+  example double(5) == 10
+
+// `ensures` states what must hold for every input; it is checked on
+// generated ones. Numbers in the intent are constants the search may use.
+fn clamp_percent(x: Int) -> Int
+  intent "Limit x to the range 0 to 100."
+  ensures result >= 0 && result <= 100
+  example clamp_percent(150) == 100
+  example clamp_percent(-7) == 0
+  example clamp_percent(42) == 42
+
+fn count_over(xs: List<Int>, limit: Int) -> Int
+  intent "How many of xs are greater than limit."
+  example count_over([1, 5, 9], 4) == 2
+  example count_over([1, 5, 9], 9) == 0
+  example count_over([], 0) == 0
+
+fn greet(name: Text) -> Text
+  example greet("Ada") == "Hello, Ada!"
+  example greet("Bob") == "Hello, Bob!"
+
+fn shout(words: List<Text>) -> Text
+  intent "The words in upper case, joined with ' '."
+  example shout(["a", "bc"]) == "A BC"
+  example shout([]) == ""
+
+// A contract alone can be enough.
+fn magnitude(n: Int) -> Int
+  ensures result >= 0
+  ensures result == n || result == -n
+
+// A law is a check on every function it mentions.
+law shouting_keeps_every_word(words: List<Text>) {
+  length(split(shout(words), " ")) >= length(words)
+}
+
+fn main() uses io {
+  print(greet("world"))
+  print(double(21))
+  print(count_over([3, 8, 12], 5))
+  print(shout(["writ", "works"]))
+  print(clamp_percent(250))
+  print(magnitude(-7))
+}

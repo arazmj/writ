@@ -1,0 +1,61 @@
+// Lock file for text.writ. Written by `writ build`; do not edit.
+// Each body below was derived by the compiler and is re-verified on every build.
+writ_lock 1
+
+derived slug by "llm:claude-haiku-4.5" spec "2fc4e41c35bee4a603e7" ask "a79cd232ccfae7175831"
+{
+  let lowered = lower(title)
+  let chars_list = chars(lowered)
+  let normalized = map(chars_list, c => { if is_alpha(c) || is_digit(c) { c } else { " " } })
+  let joined = join(normalized, "")
+  let words_list = words(joined)
+  join(words_list, "-")
+}
+
+derived roman by "llm:claude-haiku-4.5" spec "60d0d882967c57b86384" ask "a1333eaed359e45e02f5"
+{
+  let values = [
+    Pair(1000, "M"),
+    Pair(900, "CM"),
+    Pair(500, "D"),
+    Pair(400, "CD"),
+    Pair(100, "C"),
+    Pair(90, "XC"),
+    Pair(50, "L"),
+    Pair(40, "XL"),
+    Pair(10, "X"),
+    Pair(9, "IX"),
+    Pair(5, "V"),
+    Pair(4, "IV"),
+    Pair(1, "I"),
+  ]
+  fold(
+    values,
+    Pair(n, ""),
+    (acc, pair) => {
+      let remaining = acc.first
+      let result = acc.second
+      let value = pair.first
+      let symbol = pair.second
+      if remaining >= value {
+        let count = remaining / value
+        let new_remaining = remaining - count * value
+        let new_result = result + repeat(symbol, count)
+        Pair(new_remaining, new_result)
+      } else {
+        acc
+      }
+    },
+  ).second
+}
+
+derived word_count by "llm:claude-haiku-4.5" spec "1b44505a7c8eb1728404" ask "f3436c7f322b231bb35f"
+{
+  fold(map(words(text), lower), dict(), (acc, w) => put(acc, w, unwrap_or(get(acc, w), 0) + 1))
+}
+
+derived is_palindrome by "llm:claude-haiku-4.5" spec "356d548b6dfd62921817" ask "149b781797b134479a88"
+{
+  let clean = filter(chars(lower(text)), c => is_alpha(c) || is_digit(c))
+  clean == reverse(clean)
+}

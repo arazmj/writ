@@ -1,0 +1,68 @@
+// Enums, `match` and floating-point numbers.
+//
+//     writ run examples/shapes.writ
+//
+// For a function over an enum the search looks for one answer per case, so
+// every case needs an example. An integer literal is a Float where a Float is
+// expected, so `Rect(2, 3)` is fine.
+
+type Shape = Circle(radius: Float) | Rect(width: Float, height: Float) | Square(side: Float)
+
+// Sizes are not negative. `area` asks for that with `requires`, so inputs that
+// break it are not generated when `area` is checked, and callers may not pass them.
+fn sensible(shape: Shape) -> Bool {
+  match shape {
+    Circle(radius) => radius >= 0
+    Rect(width, height) => width >= 0 && height >= 0
+    Square(side) => side >= 0
+  }
+}
+
+fn area(shape: Shape) -> Float
+  requires sensible(shape)
+  intent "The area of the shape, taking pi as 3.14159."
+  ensures result >= 0
+  example area(Rect(2, 3)) == 6
+  example area(Rect(1.5, 3)) == 4.5
+  example area(Square(3)) == 9
+  example area(Square(0.5)) == 0.25
+  example area(Circle(1)) == 3.14159
+  example area(Circle(2)) == 12.56636
+
+fn name(shape: Shape) -> Text
+  example name(Circle(1)) == "circle"
+  example name(Rect(1, 2)) == "rectangle"
+  example name(Square(1)) == "square"
+
+fn is_round(shape: Shape) -> Bool
+  example is_round(Circle(1))
+  example !is_round(Rect(1, 2))
+  example !is_round(Square(1))
+
+fn mean(xs: List<Float>) -> Float
+  requires !is_empty(xs)
+  intent "The sum divided by how many there are."
+  example mean([1, 2, 3]) == 2
+  example mean([0.5]) == 0.5
+  example mean([1, 2]) == 1.5
+
+// Written by hand. It calls `area`, so it has to pass the same demand on to
+// its own callers; without this `requires` the build fails with the shape
+// that breaks it.
+fn describe(shape: Shape) -> Text
+  requires sensible(shape)
+{
+  name(shape) + " of area " + to_text(area(shape))
+}
+
+law squares_are_rectangles(side: Float) {
+  side < 0 || area(Square(side)) == area(Rect(side, side))
+}
+
+fn main() uses io {
+  let shapes = [Circle(1), Rect(2, 3), Square(1.5)]
+  for shape in shapes {
+    print(describe(shape))
+  }
+  print("mean area " + to_text(mean(map(shapes, area))))
+}

@@ -1,0 +1,16 @@
+[package]
+name = "writ"
+version = "0.1.0"
+edition = "2021"
+description = "Writ: the reviewable spec is the source; AI derives the rest at compile time, verified and pinned."
+
+[lib]
+name = "writ"
+path = "src/lib.rs"
+
+[[bin]]
+name = "writ"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3

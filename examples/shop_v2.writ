@@ -1,0 +1,82 @@
+// shop.writ after a change of the kind a coding agent makes: "cap percentage
+// coupons at 50% and save the receipt to a file".
+//
+// Compare the two versions with:
+//
+//     writ diff examples/shop.writ examples/shop_v2.writ
+
+type Item = { name: Text, price: Int, qty: Int }
+type Coupon = Percent(off: Int) | Flat(off: Int) | NoCoupon
+type Order = { items: List<Item>, coupon: Coupon }
+
+fn line_total(item: Item) -> Int
+  intent "Price times quantity, in cents."
+  example line_total(Item("pen", 300, 2)) == 600
+  example line_total(Item("ink", 1250, 1)) == 1250
+
+fn subtotal(order: Order) -> Int
+  calls line_total
+  intent "Sum of the line totals."
+  example subtotal(Order([Item("pen", 300, 2), Item("ink", 1250, 1)], NoCoupon)) == 1850
+  example subtotal(Order([], NoCoupon)) == 0
+
+fn discount(coupon: Coupon, amount: Int) -> Int
+  intent "What a coupon takes off an amount: Percent(off) takes off / 100 of it,"
+  intent "capped at 50 percent; Flat(off) takes that many cents, NoCoupon takes nothing."
+  example discount(Percent(10), 2000) == 200
+  example discount(Percent(10), 55) == 5
+  example discount(Percent(80), 1000) == 500
+  example discount(Flat(500), 2000) == 500
+  example discount(Flat(300), 100) == 300
+  example discount(NoCoupon, 2000) == 0
+
+fn total(order: Order) -> Int
+  calls subtotal, discount
+  intent "The subtotal less the coupon's discount, but never below 0."
+  ensures result >= 0
+  example total(Order([Item("pen", 300, 2)], NoCoupon)) == 600
+  example total(Order([Item("pen", 300, 2)], Percent(10))) == 540
+  example total(Order([Item("pen", 300, 2)], Flat(1000))) == 0
+
+fn units(order: Order) -> Int
+  intent "How many units the order contains: the sum of every qty."
+  example units(Order([Item("pen", 300, 2), Item("ink", 1250, 3)], NoCoupon)) == 5
+  example units(Order([], NoCoupon)) == 0
+
+// Written by hand: formatting is fiddly, and that is fine. A written body is
+// held to its examples and contract exactly as a derived one is.
+fn money(cents: Int) -> Text
+  requires cents >= 0
+  example money(1205) == "$12.05"
+  example money(600) == "$6.00"
+  example money(7) == "$0.07"
+{
+  "$" + to_text(cents / 100) + "." + pad_left(to_text(cents % 100), 2, "0")
+}
+
+fn receipt(order: Order) -> Text
+  example receipt(Order([Item("pen", 300, 2)], Percent(10))) == "2 x pen\ntotal $5.40"
+{
+  let lines = map(order.items, item => to_text(item.qty) + " x " + item.name)
+  join(lines + ["total " + money(total(order))], "\n")
+}
+
+// Only functions that say `uses` can touch the outside world, and the
+// compiler never derives those.
+fn main() uses io, fs {
+  let order = Order([Item("pen", 300, 2), Item("ink", 1250, 1)], Percent(10))
+  print(receipt(order))
+  print(to_text(units(order)) + " units")
+  match write_file("receipt.txt", receipt(order)) {
+    Ok(_) => print("saved receipt.txt")
+    Err(why) => print("could not save the receipt: " + why)
+  }
+}
+
+law subtotal_adds_up(a: List<Item>, b: List<Item>) {
+  subtotal(Order(a + b, NoCoupon)) == subtotal(Order(a, NoCoupon)) + subtotal(Order(b, NoCoupon))
+}
+
+law no_coupon_no_discount(order: Order) {
+  total(order with (coupon: NoCoupon)) == max(subtotal(order), 0)
+}

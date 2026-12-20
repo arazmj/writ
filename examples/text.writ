@@ -1,0 +1,57 @@
+// Text utilities the search engine cannot derive: their bodies need recursion
+// or more steps than it will try. A language model wrote these bodies, once.
+// They are pinned in text.writ.lock, so building this file needs no model:
+//
+//     writ check examples/text.writ
+//
+// Each body was accepted only after it type-checked as pure code and passed
+// every example and `ensures` below on generated inputs.
+
+fn slug(title: Text) -> Text
+  intent "A URL slug: lower case, with every run of characters that are not"
+  intent "letters or digits turned into a single hyphen, and no hyphen at either end."
+  ensures slug(result) == result
+  ensures !contains(result, " ") && !starts_with(result, "-") && !ends_with(result, "-")
+  example slug("Hello, World!") == "hello-world"
+  example slug("  Writ: the spec IS the source  ") == "writ-the-spec-is-the-source"
+  example slug("a--b") == "a-b"
+  example slug("") == ""
+
+fn roman(n: Int) -> Text
+  requires n >= 1 && n <= 3999
+  intent "n as a Roman numeral."
+  example roman(4) == "IV"
+  example roman(9) == "IX"
+  example roman(14) == "XIV"
+  example roman(1994) == "MCMXCIV"
+  example roman(3888) == "MMMDCCCLXXXVIII"
+
+fn word_count(text: Text) -> Dict<Text, Int>
+  intent "How often each word occurs, ignoring case. Words are separated by whitespace."
+  ensures sum(values(result)) == length(words(text))
+  example word_count("the cat and The hat") == dict_from([Pair("and", 1), Pair("cat", 1), Pair("hat", 1), Pair("the", 2)])
+  example word_count("") == dict()
+
+fn is_palindrome(text: Text) -> Bool
+  intent "Whether the letters and digits of the text read the same in both"
+  intent "directions, ignoring case and everything else."
+  ensures result == is_palindrome(reverse(text))
+  example is_palindrome("A man, a plan, a canal: Panama")
+  example is_palindrome("No lemon, no melon")
+  example is_palindrome("")
+  example !is_palindrome("Writ")
+  example !is_palindrome("almost a palindrome")
+  example !is_palindrome("ab")
+
+// A law is a check on every function it mentions. This one is why no shortcut
+// that merely fits the six examples above can be derived for is_palindrome.
+law wrapping_keeps_a_palindrome(text: Text, c: Text) {
+  is_palindrome(c + text + reverse(c)) == is_palindrome(text)
+}
+
+fn main() uses io {
+  print(slug("Humans can follow the changes!"))
+  print(roman(2026))
+  print(word_count("to be or not to be"))
+  print(is_palindrome("Was it a car or a cat I saw?"))
+}

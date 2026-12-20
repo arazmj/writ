@@ -1,0 +1,3 @@
+# The interpreter is recursive; give test threads the same roomy stack the CLI uses.
+[env]
+RUST_MIN_STACK = "1073741824"
