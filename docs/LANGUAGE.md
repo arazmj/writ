@@ -402,7 +402,7 @@ The model engine is configured through the environment:
 ```text
 writ_lock 1
 
-derived line_total by "search/1" spec "23d8771b1545e3de2254" ask "39476bce7cfc4b837263"
+derived line_total by "search/2" spec "23d8771b1545e3de2254" ask "39476bce7cfc4b837263"
 {
   item.price * item.qty
 }

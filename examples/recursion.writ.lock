@@ -1,0 +1,29 @@
+// Lock file for recursion.writ. Written by `writ build`; do not edit.
+// Each body below was derived by the compiler and is re-verified on every build.
+writ_lock 1
+
+derived factorial by "search/2" spec "8bf51f53480263773ff7" ask "75df8b2e6019dcab27d9"
+{
+  if n == 0 { 1 } else { n * factorial(n - 1) }
+}
+
+derived fib by "search/2" spec "a98370c2013d4353f2cd" ask "c772cf9f56b94156ef59"
+{
+  if n <= 1 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+derived size by "search/2" spec "cc6e088529c102d586a7" ask "23780e26a01021530d87"
+{
+  match t {
+    Leaf => 0
+    Node(left, _, right) => size(left) + size(right) + 1
+  }
+}
+
+derived depth by "search/2" spec "635f39383128aa6a5837" ask "6850b043de0bf929c664"
+{
+  match t {
+    Leaf => 0
+    Node(left, _, right) => max(depth(left), depth(right)) + 1
+  }
+}

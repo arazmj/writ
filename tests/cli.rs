@@ -55,7 +55,7 @@ const SPEC: &str = "fn double(x: Int) -> Int\n  example double(2) == 4\n  exampl
 
 #[test]
 fn every_example_is_pinned_and_the_search_bodies_reproduce() {
-    for example in ["tour", "shop", "shop_v2", "shapes", "text", "gcd"] {
+    for example in ["tour", "shop", "shop_v2", "shapes", "recursion", "text", "gcd"] {
         let run = writ(&["check", &format!("examples/{}.writ", example), "--reproduce"]);
         assert!(run.ok, "{example}:\n{}{}", run.stdout, run.stderr);
         assert!(run.stdout.contains("ok: "), "{example}:\n{}", run.stdout);
@@ -73,6 +73,8 @@ fn the_examples_run() {
     assert!(shapes.stdout.starts_with("circle of area 3.14159\nrectangle of area 6.0\nsquare of area 2.25\n"), "{}{}", shapes.stdout, shapes.stderr);
     let text = writ(&["run", "examples/text.writ"]);
     assert_eq!(text.stdout, "humans-can-follow-the-changes\nMMXXVI\ndict_from([Pair(\"be\", 2), Pair(\"not\", 1), Pair(\"or\", 1), Pair(\"to\", 2)])\ntrue\n", "{}", text.stderr);
+    let recursion = writ(&["run", "examples/recursion.writ"]);
+    assert_eq!(recursion.stdout, "3628800\n6765\n4\n3\n", "{}", recursion.stderr);
     let gcd = writ(&["run", "examples/gcd.writ"]);
     assert_eq!(gcd.stdout, "21\n", "{}", gcd.stderr);
 }
@@ -105,13 +107,13 @@ fn build_pins_and_check_refuses_to_derive() {
 
     let build = writ_in(&dir.0, &["build", "a.writ"], &[]);
     assert!(build.ok, "{}", build.stderr);
-    assert!(build.stdout.contains("  derived  double  search/1  x + x\n"), "{}", build.stdout);
+    assert!(build.stdout.contains("  derived  double  search/2  x + x\n"), "{}", build.stdout);
     assert!(build.stdout.contains("wrote a.writ.lock\n"), "{}", build.stdout);
-    assert!(dir.read("a.writ.lock").contains("derived double by \"search/1\""));
+    assert!(dir.read("a.writ.lock").contains("derived double by \"search/2\""));
 
     // The second build has nothing to do and leaves the lock alone.
     let again = writ_in(&dir.0, &["build", "a.writ"], &[]);
-    assert!(again.ok && again.stdout.contains("  pinned   double  search/1\n") && !again.stdout.contains("wrote"), "{}", again.stdout);
+    assert!(again.ok && again.stdout.contains("  pinned   double  search/2\n") && !again.stdout.contains("wrote"), "{}", again.stdout);
     assert!(writ_in(&dir.0, &["check", "a.writ", "--reproduce"], &[]).ok);
     assert_eq!(writ_in(&dir.0, &["run", "a.writ"], &[]).stdout, "42\n");
 
@@ -132,7 +134,7 @@ fn build_pins_and_check_refuses_to_derive() {
     let check = writ_in(&dir.0, &["check", "a.writ"], &[]);
     assert!(!check.ok && check.stderr.contains("the pinned body of `double` was derived for a different spec"), "{}", check.stderr);
     let build = writ_in(&dir.0, &["build", "a.writ"], &[]);
-    assert!(build.ok && build.stdout.contains("  derived  double  search/1  x * x\n"), "{}{}", build.stdout, build.stderr);
+    assert!(build.ok && build.stdout.contains("  derived  double  search/2  x * x\n"), "{}{}", build.stdout, build.stderr);
     assert_eq!(writ_in(&dir.0, &["run", "a.writ"], &[]).stdout, "441\n");
 
     // With no derived function left, the lock file goes away.
@@ -150,7 +152,7 @@ fn eval_show_and_prompt() {
 
     let show = writ(&["show", "examples/shop.writ"]);
     assert!(show.stdout.contains("fn subtotal(order: Order) -> Int\n  calls line_total\n  intent \"Sum of the line totals.\"\n"), "{}", show.stdout);
-    assert!(show.stdout.contains("  // body derived by search/1\n{\n  sum(map(order.items, line_total))\n}\n"), "{}", show.stdout);
+    assert!(show.stdout.contains("  // body derived by search/2\n{\n  sum(map(order.items, line_total))\n}\n"), "{}", show.stdout);
 
     let prompt = writ(&["prompt", "examples/shop.writ", "total"]);
     assert!(prompt.stdout.starts_with("You write function bodies in Writ"), "{}", prompt.stdout);

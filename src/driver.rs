@@ -15,7 +15,7 @@ use crate::llm::{self, Oracle, Usage};
 use crate::lock::{Entry, Lock};
 use crate::parser::{normalize_body, parse_expr, parse_module};
 use crate::printer::{body_pretty, expr_flat, fn_clauses, fn_signature, law_signature, type_decl};
-use crate::search::{self, Alternative, Budget, Searcher, Step};
+use crate::search::{self, Budget, Searcher, Step};
 use crate::spec::spec_of;
 use crate::value::{Env, Value};
 use crate::verify::{call_text, valid_inputs, verify_fn, verify_law, Checked, Failure, Limits};
@@ -257,17 +257,26 @@ fn neighbours(body: &Expr) -> Vec<(Expr, String)> {
     out
 }
 
+/// Another body that passes every check, and an input on which the two
+/// return different results.
+struct Rival {
+    body: Expr,
+    witness: Vec<Value>,
+    first: Value,
+    second: Value,
+}
+
 /// What the search engine came up with.
 struct Found {
     body: Expr,
     checked: Checked,
     /// Another body of about the same cost that fits the spec but behaves differently.
-    rival: Option<Alternative>,
+    rival: Option<Rival>,
 }
 
 /// Where two bodies that both pass the checks part ways, and how to say which
 /// is meant. `which` names the two.
-fn settle(f: &FnDecl, rival: &Alternative, which: [&str; 2]) -> Vec<String> {
+fn settle(f: &FnDecl, rival: &Rival, which: [&str; 2]) -> Vec<String> {
     let call = call_text(&f.name, &rival.witness);
     let example = |result: &Value| match result {
         Value::Bool(true) => format!("    example {}", call),
@@ -283,7 +292,7 @@ fn settle(f: &FnDecl, rival: &Alternative, which: [&str; 2]) -> Vec<String> {
 }
 
 /// Explains a spec that two different bodies satisfy, and how to settle it.
-fn dilemma(f: &FnDecl, body: &Expr, rival: &Alternative) -> Vec<String> {
+fn dilemma(f: &FnDecl, body: &Expr, rival: &Rival) -> Vec<String> {
     let bodies = ["two bodies of similar simplicity fit it:".to_string(), format!("    {}", expr_flat(body.peel())), format!("    {}", expr_flat(rival.body.peel()))];
     bodies.into_iter().chain(settle(f, rival, ["with the first", "with the second"])).collect()
 }
@@ -344,9 +353,11 @@ impl<'a> Build<'a> {
                 let mut rival = None;
                 for _ in 0..3 {
                     let Some(other) = searcher.alternative(program) else { break };
-                    if try_body(self.env, program, f, allowed, laws, &other.body, self.opts.limits).is_ok() {
-                        rival = Some(other);
-                        break;
+                    if let Ok((checked_other, _)) = try_body(self.env, program, f, allowed, laws, &other.body, self.opts.limits) {
+                        rival = self.tell_apart(program, f, &body, &checked_other, Some(other.input)).map(|rival| Rival { body: other.body, ..rival });
+                        if rival.is_some() {
+                            break;
+                        }
                     }
                 }
                 // Or one that differs only in where it draws a line?
@@ -363,11 +374,14 @@ impl<'a> Build<'a> {
         result
     }
 
-    /// A neighbour of `body` that passes every check and yet returns something
-    /// else for an input the function accepts, and what sets it apart.
-    fn neighbour(&self, program: &mut Program, f: &FnDecl, allowed: &BTreeSet<String>, laws: &[&LawDecl], body: &Expr) -> Option<(Alternative, String)> {
+    /// An input the function accepts on which two bodies for it, both checked,
+    /// return different results. The input the search engine pointed at is
+    /// tried first; after it, the shortest of the generated ones to read.
+    fn tell_apart(&self, program: &mut Program, f: &FnDecl, body: &Expr, other: &Expr, hint: Option<Vec<Value>>) -> Option<Rival> {
         let limits = self.opts.limits;
-        let inputs = valid_inputs(self.env, program, f, limits);
+        program.set_body(&f.name, Some(body.clone()));
+        let hinted = hint.is_some();
+        let inputs: Vec<Vec<Value>> = hint.into_iter().chain(valid_inputs(self.env, program, f, limits)).collect();
         let results = |program: &Program| -> Vec<Option<Value>> {
             let mut it = Interp::new(program);
             let mut run = |args: &Vec<Value>| {
@@ -376,17 +390,21 @@ impl<'a> Build<'a> {
             };
             inputs.iter().map(&mut run).collect()
         };
-        program.set_body(&f.name, Some(body.clone()));
         let first = results(program);
+        program.set_body(&f.name, Some(other.clone()));
+        let second = results(program);
+        let differs = |i: &usize| first[*i].is_some() && second[*i].is_some() && first[*i] != second[*i];
+        let at = if hinted && differs(&0) { Some(0) } else { (0..inputs.len()).filter(differs).min_by_key(|i| call_text(&f.name, &inputs[*i]).len()) }?;
+        Some(Rival { body: other.clone(), witness: inputs[at].clone(), first: first[at].clone()?, second: second[at].clone()? })
+    }
+
+    /// A neighbour of `body` that passes every check and yet returns something
+    /// else for an input the function accepts, and what sets it apart.
+    fn neighbour(&self, program: &mut Program, f: &FnDecl, allowed: &BTreeSet<String>, laws: &[&LawDecl], body: &Expr) -> Option<(Rival, String)> {
         for (other, change) in neighbours(body).into_iter().take(MAX_NEIGHBOURS) {
-            if try_body(self.env, program, f, allowed, laws, &other, limits).is_err() {
-                continue;
-            }
-            let second = results(program);
-            // The input that tells the two apart, and the shortest such to read.
-            let differs = (0..inputs.len()).filter(|i| first[*i].is_some() && second[*i].is_some() && first[*i] != second[*i]);
-            if let Some(i) = differs.min_by_key(|i| call_text(&f.name, &inputs[*i]).len()) {
-                return Some((Alternative { body: other, witness: inputs[i].clone(), first: first[i].clone()?, second: second[i].clone()? }, change));
+            let Ok((checked_other, _)) = try_body(self.env, program, f, allowed, laws, &other, self.opts.limits) else { continue };
+            if let Some(rival) = self.tell_apart(program, f, body, &checked_other, None) {
+                return Some((Rival { body: other, ..rival }, change));
             }
         }
         None
@@ -431,7 +449,7 @@ impl<'a> Build<'a> {
             } else if self.opts.frozen {
                 let what = "its clauses, a law about it, or a function they run on changed since".to_string();
                 return Err(self.error(f.name_span, format!("the pinned body of `{}` was derived for a different spec", f.name), vec![what, rebuild]));
-            } else if old.ask == spec.ask && old.engine != search::ENGINE {
+            } else if old.ask == spec.ask && !search::is_search(&old.engine) {
                 // Only checks changed. A model's answer that still passes is kept:
                 // tightening a spec should not change behaviour it already had.
                 match try_body(self.env, program, f, &allowed, laws, &old.body, limits) {
@@ -510,6 +528,9 @@ impl<'a> Build<'a> {
             }
             None => {
                 tried.push("add examples, put the numbers and \"phrases\" that matter in the `intent`, name helpers with `calls`; or write the body".to_string());
+                if !f.params.is_empty() {
+                    tried.push("a body that calls itself is found only if the examples also cover the smaller inputs it would call itself on".to_string());
+                }
                 Err(self.error(f.name_span, format!("cannot derive a body for `{}`", f.name), tried))
             }
         }
@@ -578,7 +599,7 @@ pub fn build(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Optio
         built.report.searched += again.report.searched;
         let flat = |entry: &Entry| expr_flat(entry.body.peel());
         let mut errors = Vec::new();
-        for (pinned, f) in built.lock.entries.iter().filter(|e| e.engine == search::ENGINE).filter_map(|e| Some((e, built.module.find_fn(&e.name)?))) {
+        for (pinned, f) in built.lock.entries.iter().filter(|e| search::is_search(&e.engine)).filter_map(|e| Some((e, built.module.find_fn(&e.name)?))) {
             let derived = again.lock.get(&f.name).map(flat).unwrap_or_default();
             if derived != flat(pinned) {
                 let notes = vec![format!("pinned:  {}", flat(pinned)), format!("derived: {}", derived), "if the lock file was not edited by hand, run `writ build --fresh`".to_string()];
@@ -597,7 +618,7 @@ fn build_once(path: &str, source: &str, lock_text: Option<&str>, opts: &mut Opti
         Some(text) => Lock::parse(text).map_err(|d| BuildError::plain(d.render(text, &format!("{}.lock", path))))?,
         None => Lock::default(),
     };
-    let pinned = Lock { entries: original.entries.iter().filter(|e| !(opts.fresh && e.engine == search::ENGINE)).cloned().collect() };
+    let pinned = Lock { entries: original.entries.iter().filter(|e| !(opts.fresh && search::is_search(&e.engine))).cloned().collect() };
     // Whatever goes wrong before any derivation, the lock stays as it is.
     let early = |message: String| BuildError { message, lock: original.clone() };
     let mut module = parse_module(source).map_err(|d| early(d.render(source, path)))?;
@@ -879,7 +900,7 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
         // Either way the lock is what a build from nothing gives.
         assert_eq!(second.lock, built(&changed, None, &mut opts()).lock);
         // A model's body is kept across such a change for as long as it passes.
-        let pinned = lock.replace("search/1", "llm:test");
+        let pinned = lock.replace("search/2", "llm:test");
         let same = source("x / 2 + 0");
         let kept = built(&same, Some(&pinned), &mut opts());
         assert_eq!((origin(&kept, "quarter"), body(&kept, "quarter").as_str()), (Origin::Kept, "half(half(x))"));
@@ -958,6 +979,65 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
         assert_eq!((body(&b, "halve").as_str(), body(&b, "twice").as_str()), ("x / 2", "x + x"));
         assert_eq!(b.report.llm.calls, 2);
         assert!(asked.borrow()[1].contains("law `halving_undoes_doubling` does not hold"), "{}", asked.borrow()[1]);
+    }
+
+    #[test]
+    fn search_finds_bodies_that_call_themselves() {
+        // What a call to the function itself returns is read off the examples,
+        // so they cover the smaller inputs too.
+        let fact = "fn fact(n: Int) -> Int requires n >= 0 && n <= 20 example fact(0) == 1 example fact(1) == 1 example fact(2) == 2 example fact(3) == 6 example fact(4) == 24";
+        let b = built(fact, None, &mut opts());
+        assert_eq!(body(&b, "fact"), "if n == 0 { 1 } else { n * fact(n - 1) }");
+        assert_eq!(b.report.fns[0].engine, "search/2");
+        assert_eq!(b.report.fns[0].samples, ["fact(5) is 120", "fact(6) is 720"]);
+        // Where they do not, there is nothing to go by, and the message says what is missing.
+        let small = Budget { evals: 30_000, ..Budget::default() };
+        let err = error("fn fact(n: Int) -> Int requires n >= 0 && n <= 20 example fact(0) == 1 example fact(3) == 6 example fact(5) == 120", None, &mut Options { budget: small, ..opts() });
+        assert!(err.contains("a body that calls itself is found only if the examples also cover the smaller inputs it would call itself on"), "{err}");
+
+        // On a type that holds values of its own type, the function is called on the parts.
+        let tree = "type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)\n\
+                    fn size(t: Tree) -> Int example size(Leaf) == 0 example size(Node(Leaf, 7, Leaf)) == 1 \
+                    example size(Node(Node(Leaf, 7, Leaf), 4, Leaf)) == 2 example size(Node(Node(Leaf, 7, Leaf), 9, Node(Leaf, 7, Leaf))) == 3";
+        assert_eq!(body(&built(tree, None, &mut opts()), "size"), "match t { Leaf => 0, Node(left, _, right) => size(left) + size(right) + 1 }");
+        // A part that no example covers is named.
+        let partial = "type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)\n\
+                       fn size(t: Tree) -> Int example size(Leaf) == 0 example size(Node(Node(Leaf, 7, Leaf), 5, Leaf)) == 2 example size(Node(Node(Leaf, 7, Leaf), 5, Node(Leaf, 7, Leaf))) == 3";
+        let err = error(partial, None, &mut Options { budget: small, ..opts() });
+        assert!(err.contains("no example says what `size(Node(Leaf, 7, Leaf))` is, which a body that calls itself on the parts of its input would need"), "{err}");
+    }
+
+    #[test]
+    fn recursive_bodies_that_differ_are_told_apart_by_running_them() {
+        // Adding the depths of the two sides fits these examples as well as taking the larger.
+        // No example separates the two, but running both on a generated tree does.
+        let source = "type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)\n\
+                      fn depth(t: Tree) -> Int intent \"the larger depth of the two sides, plus one\" example depth(Leaf) == 0 example depth(Node(Leaf, 7, Leaf)) == 1 \
+                      example depth(Node(Node(Leaf, 7, Leaf), 4, Leaf)) == 2 example depth(Node(Leaf, 9, Node(Leaf, 7, Leaf))) == 2";
+        let err = error(source, None, &mut opts());
+        assert!(
+            err.contains(
+                "  =     match t { Leaf => 0, Node(left, _, right) => depth(left) + depth(right) + 1 }\n  =     match t { Leaf => 0, Node(left, _, right) => max(depth(left), depth(right)) + 1 }\n"
+            ),
+            "{err}"
+        );
+        assert!(err.contains("  = they differ on depth(Node(Node(Leaf, 0, Leaf), 1, Node(Leaf, 0, Leaf))): 3 with the first, 2 with the second\n"), "{err}");
+        // An example on which they differ settles it.
+        let settled = format!("{} example depth(Node(Node(Leaf, 7, Leaf), 9, Node(Leaf, 7, Leaf))) == 2", source);
+        assert_eq!(body(&built(&settled, None, &mut opts()), "depth"), "match t { Leaf => 0, Node(left, _, right) => max(depth(left), depth(right)) + 1 }");
+    }
+
+    #[test]
+    fn a_lock_from_an_older_search_engine_still_counts() {
+        let lock = built(SHOP, None, &mut opts()).lock.render("test.writ");
+        let old = lock.replace("search/2", "search/1");
+        assert_ne!(old, lock);
+        // Its bodies are verified and used, and say who derived them.
+        let b = built(SHOP, Some(&old), &mut Options { frozen: true, reproduce: true, ..opts() });
+        assert!(b.lock.entries.iter().all(|e| e.engine == "search/1"));
+        assert_eq!(b.lock.render("test.writ"), old);
+        // A fresh build derives them with the engine at hand.
+        assert_eq!(built(SHOP, Some(&old), &mut Options { fresh: true, ..opts() }).lock.render("test.writ"), lock);
     }
 
     #[test]
@@ -1148,7 +1228,7 @@ fn digit_sum(n: Int) -> Int
         assert!(failed.message.contains("cannot derive a body for `hard`"), "{}", failed.message);
         // `double` was derived and verified; `triple` was never reached, so its pin survives.
         let kept: Vec<(&str, &str)> = failed.lock.entries.iter().map(|e| (e.name.as_str(), e.engine.as_str())).collect();
-        assert_eq!(kept, [("double", "search/1"), ("triple", "llm:m")]);
+        assert_eq!(kept, [("double", "search/2"), ("triple", "llm:m")]);
         // A source that does not even parse leaves the lock alone.
         let failed = build("test.writ", "fn (", Some(first), &mut opts()).err().unwrap();
         assert_eq!(failed.lock.entries.len(), 2);
@@ -1181,7 +1261,7 @@ fn digit_sum(n: Int) -> Int
         assert!(eval(&b, "print(1)", 100_000).unwrap_err().contains("not allowed in an evaluated expression"));
         let listing = show(&b);
         assert!(listing.contains("fn line_total(item: Item) -> Int\n  intent \"Price times quantity.\"\n  requires item.price >= 0 && item.qty >= 0\n"), "{listing}");
-        assert!(listing.contains("  // body derived by search/1\n{\n  item.price * item.qty\n}\n"), "{listing}");
+        assert!(listing.contains("  // body derived by search/2\n{\n  item.price * item.qty\n}\n"), "{listing}");
         assert!(listing.contains("fn main()\n  uses io\n{\n  print(names([Item(\"pen\", 300, 2)]))"), "{listing}");
         assert!(listing.contains("law total_of_one(item: Item) {\n  item.price < 0 || item.qty < 0 || total([item]) == line_total(item)\n}"), "{listing}");
     }

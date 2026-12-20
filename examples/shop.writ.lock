@@ -2,17 +2,17 @@
 // Each body below was derived by the compiler and is re-verified on every build.
 writ_lock 1
 
-derived line_total by "search/1" spec "23d8771b1545e3de2254" ask "39476bce7cfc4b837263"
+derived line_total by "search/2" spec "23d8771b1545e3de2254" ask "39476bce7cfc4b837263"
 {
   item.price * item.qty
 }
 
-derived subtotal by "search/1" spec "4c789c4088918e3e106f" ask "07d8cdd75bd2a095c667"
+derived subtotal by "search/2" spec "4c789c4088918e3e106f" ask "07d8cdd75bd2a095c667"
 {
   sum(map(order.items, line_total))
 }
 
-derived discount by "search/1" spec "0022650c2fa73c5e9a0b" ask "ac0175c19901cd2219bd"
+derived discount by "search/2" spec "0022650c2fa73c5e9a0b" ask "ac0175c19901cd2219bd"
 {
   match coupon {
     Percent(off) => amount * off / 100
@@ -21,12 +21,12 @@ derived discount by "search/1" spec "0022650c2fa73c5e9a0b" ask "ac0175c19901cd22
   }
 }
 
-derived total by "search/1" spec "7cd8f7670b0689ea8ea0" ask "aaf309fbbc3b3c80709e"
+derived total by "search/2" spec "7cd8f7670b0689ea8ea0" ask "aaf309fbbc3b3c80709e"
 {
   max(subtotal(order) - discount(order.coupon, subtotal(order)), 0)
 }
 
-derived units by "search/1" spec "1ff4bb6d4c3ba2d0dd6c" ask "5f9b583906d8a80a6598"
+derived units by "search/2" spec "1ff4bb6d4c3ba2d0dd6c" ask "5f9b583906d8a80a6598"
 {
   sum(map(order.items, item => item.qty))
 }

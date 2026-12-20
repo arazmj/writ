@@ -26,21 +26,30 @@ use crate::ast::*;
 use crate::builtins;
 use crate::check::ModuleEnv;
 use crate::diag::Span;
+use crate::gen::{Gen, Pool, Rng};
 use crate::interp::{Fault, Interp, Program};
 use crate::parser::parse_expr;
 use crate::printer::expr_flat;
 use crate::types::{Con, Scheme, Type};
 use crate::value::{Env, Value};
-use crate::verify::{valid_inputs, Limits};
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use crate::verify::{call_text, valid_inputs, Limits};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::rc::Rc;
 
 /// Recorded in lock files; bumped whenever the engine could answer differently.
-pub const ENGINE: &str = "search/1";
+pub const ENGINE: &str = "search/2";
+
+/// True for the name of any version of this engine, as recorded in a lock file.
+pub fn is_search(engine: &str) -> bool {
+    engine.starts_with("search/")
+}
 
 const MIN_WORLDS: usize = 6;
 /// Worlds wanted for each case of a parameter that a `match` may split on.
 const CASE_WORLDS: usize = 4;
+/// Generated worlds wanted on top of the examples for a case that holds
+/// values of its own type: there a body calls itself, and examples say least.
+const NESTED_CASE_PROBES: usize = 3;
 const EVAL_FUEL: u64 = 20_000;
 /// Lists up to this cost are mapped and filtered over.
 const SITE_MAX_COST: u32 = 5;
@@ -57,6 +66,13 @@ const IF_COST: u32 = 3;
 const ALTERNATIVE_EVALS: u64 = 40_000;
 /// A `match` on a parameter is tried once plain bodies up to this cost have failed.
 const SPLIT_AFTER: u32 = 8;
+/// What it costs a body to call the function it belongs to.
+const REC_COST: u32 = 1;
+/// The most such a call may cost, arguments included: the arguments are small steps down.
+const REC_MAX_COST: u32 = 10;
+/// A body that calls itself needs a way out. An `if` with a base case and a
+/// test that together cost no more than this comes with the call at no charge.
+const BASE_CASE_COST: u32 = 8;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -73,6 +89,9 @@ impl Default for Budget {
 }
 
 type Vals = Rc<Vec<Option<Value>>>;
+type Known = Rc<BTreeMap<Vec<Value>, Value>>;
+/// For each world, the arguments of every call a term makes to the function being derived.
+type Calls = Rc<Vec<Vec<Vec<Value>>>>;
 /// One case of a `match`: the worlds it covers, and its answers with their values there.
 type CaseAnswers = (Vec<usize>, Vec<(Arm, Vals)>);
 
@@ -87,6 +106,8 @@ enum Op {
     /// A constructor; `true` when its arguments are written with field names.
     Ctor(String, bool),
     With(String),
+    /// A call of the function being derived, from inside its own body.
+    Rec(String),
 }
 
 struct Comp {
@@ -173,6 +194,9 @@ struct Setup {
     ret: Type,
     /// Record fields the intent names; a body is expected to read them.
     named_fields: Vec<String>,
+    /// What the examples say the function returns, by its arguments. This is
+    /// all that is known of a call the body makes to the function itself.
+    known: Known,
 }
 
 struct Term {
@@ -184,6 +208,24 @@ struct Term {
     closed: bool,
     /// Mentions the variable of the lambda being built.
     uses_var: bool,
+    /// Worlds where the value rests on a guess: it needs a result of the
+    /// function itself that no example gives. The value there serves to tell
+    /// terms apart and is never taken for the truth.
+    pending: u64,
+    /// Set when the term calls the function being derived: what it calls it with.
+    calls: Option<Calls>,
+}
+
+impl Term {
+    /// A term that does not call the function being derived.
+    fn plain(expr: Rc<Expr>, ty: Type, cost: u32, vals: Vals, closed: bool, uses_var: bool) -> Term {
+        Term { expr, ty, cost, vals, closed, uses_var, pending: 0, calls: None }
+    }
+
+    /// Whether the term calls the function being derived.
+    fn rec(&self) -> bool {
+        self.calls.is_some()
+    }
 }
 
 /// What every enumeration step needs.
@@ -216,12 +258,56 @@ struct Enumerator {
     terms: Vec<Term>,
     /// Term ids by type, then by cost. Ordered, so enumeration is deterministic.
     index: BTreeMap<Type, Vec<Rc<Vec<usize>>>>,
-    seen: HashSet<(Type, Vals)>,
+    seen: HashSet<(Type, Vals, u64)>,
     /// The highest cost that has been enumerated.
     level: u32,
     vars: Vec<usize>,
     sites: Vec<Site>,
     nested: bool,
+    /// The arguments of the function on each world. Absent inside a lambda,
+    /// where a body does not call its own function.
+    inputs: Option<Rc<Vec<Vec<Value>>>>,
+    /// Parts of example inputs for which no example says what the function returns.
+    missed: BTreeSet<Vec<Value>>,
+}
+
+/// What a call of the function itself gives, as far as the examples say.
+enum Recall {
+    Known(Value),
+    /// The call is sound, but no example gives its result.
+    Unknown,
+    /// The arguments are no smaller than the function's own: it would not end.
+    Never,
+}
+
+/// A stand-in for a result of the function that no example gives: arbitrary,
+/// but the same for the same arguments. With it, two bodies that use the
+/// result differently come out different, which is all it is for.
+fn guess(env: &ModuleEnv, prog: &Program, name: &str, ret: &Type, call: &[Value]) -> Option<Value> {
+    let seed = Rng::seed_from(&call_text(name, call));
+    match ret {
+        // Large enough not to pass for 0, 1 or any number a spec is likely to name.
+        Type::Int => Some(Value::Int(1000 + (seed % 8999) as i64)),
+        _ => Gen::new(env, prog, seed, &Pool::default()).value(ret, 6),
+    }
+}
+
+/// A measure of size. A body may call its own function only on arguments
+/// that are smaller by it, which is what makes the calls come to an end.
+fn weight(v: &Value) -> u128 {
+    let sum = |parts: &mut dyn Iterator<Item = u128>| parts.fold(0u128, u128::saturating_add);
+    match v {
+        Value::Int(n) => n.unsigned_abs() as u128,
+        Value::Text(s) => s.chars().count() as u128,
+        Value::List(items) => sum(&mut items.iter().map(|item| 1 + weight(item))),
+        Value::Data(d) => 1 + sum(&mut d.fields.iter().map(weight)),
+        Value::Dict(d) => sum(&mut d.iter().map(|(k, v)| 1 + weight(k).saturating_add(weight(v)))),
+        Value::Unit | Value::Bool(_) | Value::Float(_) | Value::Func(_) => 0,
+    }
+}
+
+fn weights(values: &[Value]) -> u128 {
+    values.iter().map(weight).fold(0u128, u128::saturating_add)
 }
 
 fn match_type(pattern: &Type, concrete: &Type, binds: &mut [Option<Type>]) -> bool {
@@ -345,6 +431,8 @@ fn apply(tools: &mut Tools, op: &Op, args: Vec<Value>) -> Result<Value, Fault> {
                 _ => Err(Fault::Other("not a record".to_string())),
             }
         }
+        // Its value comes from the examples, not from running anything.
+        Op::Rec(name) => Err(Fault::NotDerived(name.clone())),
     }
 }
 
@@ -353,7 +441,7 @@ fn build_expr(setup_env: &ModuleEnv, op: &Op, args: Vec<Expr>) -> Expr {
     let mut next = || args.next().unwrap();
     match op {
         Op::Builtin(index) => Expr::call(builtins::BUILTINS[*index].name, args.collect()),
-        Op::User(name) => Expr::call(name, args.collect()),
+        Op::User(name) | Op::Rec(name) => Expr::call(name, args.collect()),
         Op::Binary(op) => {
             let lhs = next();
             Expr::binary(*op, lhs, next())
@@ -375,7 +463,20 @@ fn build_expr(setup_env: &ModuleEnv, op: &Op, args: Vec<Expr>) -> Expr {
 
 impl Enumerator {
     fn new(worlds: usize, nested: bool) -> Enumerator {
-        Enumerator { worlds, terms: Vec::new(), index: BTreeMap::new(), seen: HashSet::new(), level: 0, vars: Vec::new(), sites: Vec::new(), nested }
+        Enumerator { worlds, terms: Vec::new(), index: BTreeMap::new(), seen: HashSet::new(), level: 0, vars: Vec::new(), sites: Vec::new(), nested, inputs: None, missed: BTreeSet::new() }
+    }
+
+    /// An enumerator for the body of the function on the given worlds, where it may call itself.
+    fn for_body(worlds: &[World]) -> Enumerator {
+        Enumerator { inputs: Some(Rc::new(worlds.iter().map(|w| w.args.clone()).collect())), ..Enumerator::new(worlds.len(), false) }
+    }
+
+    fn recall(&self, known: &Known, world: usize, call: &[Value]) -> Recall {
+        let Some(inputs) = &self.inputs else { return Recall::Never };
+        if weights(call) >= weights(&inputs[world]) {
+            return Recall::Never;
+        }
+        known.get(call).map_or(Recall::Unknown, |result| Recall::Known(result.clone()))
     }
 
     fn ids(&self, ty: &Type, cost: u32) -> Option<Rc<Vec<usize>>> {
@@ -387,7 +488,7 @@ impl Enumerator {
         if !setup.universe.allows(&term.ty) || term.vals.iter().all(Option::is_none) {
             return None;
         }
-        if !self.seen.insert((term.ty.clone(), term.vals.clone())) {
+        if !self.seen.insert((term.ty.clone(), term.vals.clone(), term.pending)) {
             return None;
         }
         let id = self.terms.len();
@@ -425,11 +526,11 @@ impl Enumerator {
         let taken: Vec<String> = self.vars.iter().map(|v| expr_flat(&self.terms[*v].expr)).collect();
         let var = element_name(&list.expr, &taken);
         let mut inner = Enumerator::new(owner.len(), true);
-        let mut seeds = vec![Term { expr: Rc::new(Expr::var(&var)), ty: elem.clone(), cost: VAR_COST, vals: Rc::new(elems), closed: false, uses_var: true }];
+        let mut seeds = vec![Term::plain(Rc::new(Expr::var(&var)), elem.clone(), VAR_COST, Rc::new(elems), false, true)];
         for v in &self.vars {
             let outer = &self.terms[*v];
             let vals = owner.iter().map(|w| outer.vals[*w].clone()).collect();
-            seeds.push(Term { expr: outer.expr.clone(), ty: outer.ty.clone(), cost: VAR_COST, vals: Rc::new(vals), closed: false, uses_var: false });
+            seeds.push(Term::plain(outer.expr.clone(), outer.ty.clone(), VAR_COST, Rc::new(vals), false, false));
         }
         inner.seed(setup, seeds);
         self.sites.push(Site { list: id, elem, var, inner });
@@ -440,7 +541,7 @@ impl Enumerator {
         // Variables must exist as terms even when two of them agree on every world.
         for var in vars {
             let id = self.terms.len();
-            self.seen.insert((var.ty.clone(), var.vals.clone()));
+            self.seen.insert((var.ty.clone(), var.vals.clone(), 0));
             let by_cost = self.index.entry(var.ty.clone()).or_default();
             while by_cost.len() <= VAR_COST as usize {
                 by_cost.push(Rc::new(Vec::new()));
@@ -453,7 +554,7 @@ impl Enumerator {
             for v in self.vars.clone() {
                 if let Type::App(Con::List, args) = &self.terms[v].ty {
                     if setup.universe.allows(&args[0]) {
-                        let term = Term { expr: self.terms[v].expr.clone(), ty: self.terms[v].ty.clone(), cost: VAR_COST, vals: self.terms[v].vals.clone(), closed: false, uses_var: false };
+                        let term = Term::plain(self.terms[v].expr.clone(), self.terms[v].ty.clone(), VAR_COST, self.terms[v].vals.clone(), false, false);
                         self.open_site(setup, v, &term, args[0].clone());
                     }
                 }
@@ -461,7 +562,7 @@ impl Enumerator {
         }
         for (ty, value, expr, cost) in &setup.leaves {
             let vals = Rc::new(vec![Some(value.clone()); self.worlds]);
-            self.add(setup, Term { expr: Rc::new(expr.clone()), ty: ty.clone(), cost: *cost, vals, closed: true, uses_var: false });
+            self.add(setup, Term::plain(Rc::new(expr.clone()), ty.clone(), *cost, vals, true, false));
         }
         self.level = VAR_COST;
     }
@@ -479,6 +580,9 @@ impl Enumerator {
         for comp in &setup.comps {
             let arity = comp.params.len();
             if cost < comp.cost + arity as u32 {
+                continue;
+            }
+            if matches!(comp.op, Op::Rec(_)) && (self.inputs.is_none() || cost > REC_MAX_COST) {
                 continue;
             }
             for split in splits(cost - comp.cost, arity) {
@@ -542,26 +646,56 @@ impl Enumerator {
         if matches!(comp.op, Op::Binary(BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)) && args[0].closed {
             return;
         }
-        if !tools.spend() {
+        let recursive = matches!(comp.op, Op::Rec(_));
+        if !recursive && !tools.spend() {
             return;
         }
-        let lazy = matches!(comp.op, Op::Binary(BinOp::And | BinOp::Or));
         let mut vals = Vec::with_capacity(self.worlds);
+        let mut pending = 0u64;
+        let mut missed: Vec<Vec<Value>> = Vec::new();
+        // The function applied to parts of its own input, as in `size(left)`.
+        let on_parts = recursive && args.iter().all(|a| matches!(a.expr.kind, ExprKind::Var(_)));
         for w in 0..self.worlds {
+            let bit = 1u64 << w;
+            let guessed = |a: &&Term| a.pending & bit != 0;
+            // `false && …` is false and `true || …` is true: the right side is never evaluated.
+            let decided = match (&comp.op, &args[0].vals[w]) {
+                (Op::Binary(BinOp::And), Some(Value::Bool(false))) => Some(false),
+                (Op::Binary(BinOp::Or), Some(Value::Bool(true))) => Some(true),
+                _ => None,
+            };
             let inputs: Option<Vec<Value>> = args.iter().map(|a| a.vals[w].clone()).collect();
-            vals.push(match inputs {
-                Some(inputs) => apply(tools, &comp.op, inputs).ok(),
-                // `false && <fault>` is false: the right side is never evaluated.
-                None if lazy => match (&comp.op, &args[0].vals[w]) {
-                    (Op::Binary(BinOp::And), Some(Value::Bool(false))) => Some(Value::Bool(false)),
-                    (Op::Binary(BinOp::Or), Some(Value::Bool(true))) => Some(Value::Bool(true)),
-                    _ => None,
+            // A value made from a guess is a guess, and so is a fault a guess may have caused.
+            let (value, rests_on_guess) = match (decided, inputs, &comp.op) {
+                (Some(left), _, _) => (Some(Value::Bool(left)), guessed(&args[0])),
+                (None, Some(inputs), Op::Rec(name)) if !args.iter().any(&guessed) => match self.recall(&tools.setup.known, w, &inputs) {
+                    Recall::Known(result) => (Some(result), false),
+                    Recall::Unknown => {
+                        // Worth telling the author when it holds up an example.
+                        if on_parts && self.inputs.as_ref().is_some_and(|own| tools.setup.known.contains_key(&own[w])) {
+                            missed.push(inputs.clone());
+                        }
+                        (guess(env, tools.it.prog, name, &comp.ret, &inputs), true)
+                    }
+                    Recall::Never => (None, false),
                 },
-                None => None,
-            });
+                (None, Some(inputs), Op::Rec(name)) => (guess(env, tools.it.prog, name, &comp.ret, &inputs), true),
+                (None, Some(inputs), op) => (apply(tools, op, inputs).ok(), args.iter().any(&guessed)),
+                // A missing argument that is not a guess is a fault, whatever else is guessed.
+                (None, None, _) => (None, args.iter().all(|a| a.vals[w].is_some() || guessed(a))),
+            };
+            if rests_on_guess {
+                pending |= bit;
+            }
+            vals.push(value);
+        }
+        self.missed.extend(missed.into_iter().take(8usize.saturating_sub(self.missed.len())));
+        // A call of the function whose result no world knows says nothing; it is not a candidate.
+        if recursive && ((0..self.worlds).all(|w| vals[w].is_none() || pending & (1 << w) != 0) || !tools.spend()) {
+            return;
         }
         let vals: Vals = Rc::new(vals);
-        if vals.iter().all(Option::is_none) || self.seen.contains(&(ty.clone(), vals.clone())) {
+        if vals.iter().all(Option::is_none) || self.seen.contains(&(ty.clone(), vals.clone(), pending)) {
             return;
         }
         let mut operands: Vec<Expr> = args.iter().map(|a| (*a.expr).clone()).collect();
@@ -574,7 +708,15 @@ impl Enumerator {
         if matches!(comp.op, Op::Binary(BinOp::Add)) && !matches!(ty, Type::Int | Type::Float) {
             expr = left_nested(expr);
         }
-        let term = Term { expr: Rc::new(expr), ty, cost: self.level + 1, vals, closed: false, uses_var: args.iter().any(|a| a.uses_var) };
+        let calls = (recursive || args.iter().any(|a| a.rec())).then(|| {
+            let on = |w: usize| {
+                let mut made: Vec<Vec<Value>> = args.iter().filter_map(|a| a.calls.as_ref()).flat_map(|calls| calls[w].iter().cloned()).collect();
+                made.extend(args.iter().map(|a| a.vals[w].clone()).collect::<Option<Vec<Value>>>().filter(|_| recursive));
+                made
+            };
+            Rc::new((0..self.worlds).map(on).collect())
+        });
+        let term = Term { expr: Rc::new(expr), ty, cost: self.level + 1, vals, closed: false, uses_var: args.iter().any(|a| a.uses_var), pending, calls };
         if let Some(id) = self.add(tools.setup, term) {
             added.push(id);
         }
@@ -615,12 +757,14 @@ impl Enumerator {
                         continue;
                     }
                     let vals: Vals = Rc::new(hof_vals(hof, &list.vals, &body.vals));
-                    if vals.iter().all(Option::is_none) || self.seen.contains(&(ty.clone(), vals.clone())) {
+                    // Where the list is still unknown, so is what is made of it.
+                    let (pending, calls) = (list.pending, list.calls.clone());
+                    if vals.iter().all(Option::is_none) || self.seen.contains(&(ty.clone(), vals.clone(), pending)) {
                         continue;
                     }
                     let lambda = lambda_expr(&site.var, (*body.expr).clone());
                     let expr = Expr::call(hof.name(), vec![(*list.expr).clone(), lambda]);
-                    if let Some(id) = self.add(tools.setup, Term { expr: Rc::new(expr), ty, cost, vals, closed: false, uses_var: false }) {
+                    if let Some(id) = self.add(tools.setup, Term { expr: Rc::new(expr), ty, cost, vals, closed: false, uses_var: false, pending, calls }) {
                         added.push(id);
                     }
                 }
@@ -902,7 +1046,7 @@ const LIBRARY: &[(&str, &str, bool, u32, &str)] = &[
 impl Setup {
     /// `constant_answer` admits the examples' common result as a constant: right
     /// for one case of a `match`, wrong for a function that should use its inputs.
-    fn new(env: &ModuleEnv, prog: &Program, f: &FnDecl, worlds: &[World], constant_answer: bool) -> Setup {
+    fn new(env: &ModuleEnv, prog: &Program, f: &FnDecl, worlds: &[World], constant_answer: bool, known: &Known) -> Setup {
         let sig = &env.fns[&f.name];
         let helpers = crate::spec::helpers(env, f);
 
@@ -1045,7 +1189,13 @@ impl Setup {
                 }
             }
         }
-        Setup { comps, leaves, hof_costs, universe, ret: sig.ret.clone(), named_fields }
+        // The function itself, on arguments smaller than its own. What it returns
+        // there is read off the examples, so they must show inputs of two sizes.
+        let sizes: BTreeSet<u128> = known.keys().map(|args| weights(args)).collect();
+        if sizes.len() >= 2 {
+            comps.push(plain(Op::Rec(f.name.clone()), sig.params.iter().map(|(_, t)| t.clone()).collect(), sig.ret.clone(), REC_COST));
+        }
+        Setup { comps, leaves, hof_costs, universe, ret: sig.ret.clone(), named_fields, known: known.clone() }
     }
 }
 
@@ -1058,13 +1208,12 @@ pub enum Step {
     Done(String),
 }
 
-/// A second body that also satisfies the spec but behaves differently.
+/// A second body that also fits every world, and seems to behave differently.
 pub struct Alternative {
     pub body: Expr,
-    /// An input on which the two bodies disagree, and their results.
-    pub witness: Vec<Value>,
-    pub first: Value,
-    pub second: Value,
+    /// An input on which the search saw the two bodies part ways. Running
+    /// both is what shows whether they really do.
+    pub input: Vec<Value>,
 }
 
 pub struct Searcher<'a> {
@@ -1081,6 +1230,8 @@ pub struct Searcher<'a> {
     queue: VecDeque<(Expr, Vals)>,
     /// For each set of worlds a result-typed term gets right, the first such term.
     covers: BTreeMap<u64, usize>,
+    /// The same, for terms that call the function itself.
+    rec_covers: BTreeMap<u64, usize>,
     /// For each truth pattern over the worlds, the first condition with it.
     conditions: BTreeMap<u64, usize>,
     rejected: HashSet<String>,
@@ -1090,6 +1241,8 @@ pub struct Searcher<'a> {
     param_names: Vec<Rc<str>>,
     result_name: Rc<str>,
     split_tried: bool,
+    /// Parts of example inputs for which no example says what the function returns.
+    missed: BTreeSet<Vec<Value>>,
 }
 
 impl<'a> Searcher<'a> {
@@ -1132,8 +1285,10 @@ impl<'a> Searcher<'a> {
             for ctor in env.ctors_of(ty) {
                 let is_case = |args: &[Value]| matches!(&args[index], Value::Data(d) if d.ctor.name == ctor.name);
                 let mut have = worlds.iter().filter(|w| is_case(&w.args)).count();
+                let nested = env.ctor_fields(ctor, ty).iter().any(|(_, field)| field == ty);
+                let wanted = if nested { CASE_WORLDS.max(have + NESTED_CASE_PROBES) } else { CASE_WORLDS };
                 for args in &generated {
-                    if have >= CASE_WORLDS {
+                    if have >= wanted {
                         break;
                     }
                     if is_case(args) && !worlds.iter().any(|w| w.args == *args) {
@@ -1143,7 +1298,8 @@ impl<'a> Searcher<'a> {
                 }
             }
         }
-        let setup = Setup::new(env, prog, f, &worlds, env.fns[&f.name].params.is_empty());
+        let known: Known = Rc::new(worlds.iter().filter_map(|w| Some((w.args.clone(), w.expected.clone()?))).collect());
+        let setup = Setup::new(env, prog, f, &worlds, env.fns[&f.name].params.is_empty(), &known);
         let mut searcher = Searcher {
             env,
             f,
@@ -1157,6 +1313,7 @@ impl<'a> Searcher<'a> {
             restarts: 0,
             queue: VecDeque::new(),
             covers: BTreeMap::new(),
+            rec_covers: BTreeMap::new(),
             conditions: BTreeMap::new(),
             rejected: HashSet::new(),
             offered: None,
@@ -1164,6 +1321,7 @@ impl<'a> Searcher<'a> {
             param_names: env.fns[&f.name].params.iter().map(|(n, _)| Rc::from(n.as_str())).collect(),
             result_name: Rc::from("result"),
             split_tried: false,
+            missed: BTreeSet::new(),
         };
         searcher.restart(prog);
         searcher
@@ -1188,13 +1346,14 @@ impl<'a> Searcher<'a> {
             .enumerate()
             .map(|(i, (name, ty))| {
                 let vals = self.worlds.iter().map(|w| Some(w.args[i].clone())).collect();
-                Term { expr: Rc::new(Expr::var(name)), ty: ty.clone(), cost: 1, vals: Rc::new(vals), closed: false, uses_var: false }
+                Term::plain(Rc::new(Expr::var(name)), ty.clone(), VAR_COST, Rc::new(vals), false, false)
             })
             .collect();
-        self.main = Enumerator::new(count, false);
+        self.main = Enumerator::for_body(&self.worlds);
         self.main.seed(&self.setup, vars);
         self.queue.clear();
         self.covers.clear();
+        self.rec_covers.clear();
         self.conditions.clear();
         self.split_tried = false;
         let mut it = Interp::new(prog);
@@ -1218,15 +1377,25 @@ impl<'a> Searcher<'a> {
     }
 
     /// Which worlds a result-typed term gets right.
-    fn cover(&self, it: &mut Interp, vals: &Vals) -> u64 {
-        self.cover_of(it, vals, &(0..self.worlds.len()).collect::<Vec<_>>())
+    fn cover(&self, it: &mut Interp, term: &Term) -> u64 {
+        self.cover_of(it, term, &(0..self.worlds.len()).collect::<Vec<_>>())
     }
 
-    /// As `cover`, for values listed for a subset of the worlds; bit `i` is for `subset[i]`.
-    fn cover_of(&self, it: &mut Interp, vals: &Vals, subset: &[usize]) -> u64 {
+    /// As `cover`, for a term whose values are listed for a subset of the worlds; bit `i` is for `subset[i]`.
+    fn cover_of(&self, it: &mut Interp, term: &Term, subset: &[usize]) -> u64 {
         let mut mask = 0u64;
         for (w, world) in subset.iter().map(|w| &self.worlds[*w]).enumerate() {
-            let Some(value) = &vals[w] else { continue };
+            if term.pending & (1 << w) != 0 {
+                // The value rests on a guess at what the function itself returns.
+                // That cannot stand in for an example, and where nothing says what
+                // is right it cannot be held against the term either: full
+                // verification, which runs the body, settles it.
+                if world.expected.is_none() {
+                    mask |= 1 << w;
+                }
+                continue;
+            }
+            let Some(value) = &term.vals[w] else { continue };
             if world.expected.as_ref().is_some_and(|e| e != value) {
                 continue;
             }
@@ -1255,15 +1424,16 @@ impl<'a> Searcher<'a> {
     fn note(&mut self, it: &mut Interp, id: usize) {
         let term = &self.main.terms[id];
         if term.ty == self.setup.ret {
-            let mask = self.cover(it, &term.vals);
+            let (mask, rec) = (self.cover(it, term), term.rec());
             if mask == self.all_worlds() {
                 self.queue.push_back(((*term.expr).clone(), term.vals.clone()));
             } else if mask != 0 {
-                self.covers.entry(mask).or_insert(id);
+                let covers = if rec { &mut self.rec_covers } else { &mut self.covers };
+                covers.entry(mask).or_insert(id);
             }
         }
         let term = &self.main.terms[id];
-        if term.ty == Type::Bool && !term.closed {
+        if term.ty == Type::Bool && !term.closed && term.pending == 0 {
             let mut truth = 0u64;
             for (w, v) in term.vals.iter().enumerate() {
                 match v {
@@ -1292,8 +1462,16 @@ impl<'a> Searcher<'a> {
             entries.truncate(limit);
             entries
         };
-        let (covers, conditions) = (cheapest(&self.covers, 120), cheapest(&self.conditions, 300));
-        let mut fits: Vec<(u32, usize, usize, usize)> = Vec::new();
+        let (mut covers, conditions) = (cheapest(&self.covers, 120), cheapest(&self.conditions, 300));
+        covers.extend(cheapest(&self.rec_covers, 40));
+        // Whether, on some example, the branch taken when the condition is
+        // `taken` calls the function with arguments that take that branch again.
+        let world_of: BTreeMap<&Vec<Value>, usize> = self.worlds.iter().enumerate().map(|(w, world)| (&world.args, w)).collect();
+        let goes_on = |calls: &Calls, truth: u64, taken: bool| {
+            let takes = |w: usize| (truth >> w) & 1 == taken as u64;
+            (0..self.worlds.len()).any(|w| takes(w) && self.worlds[w].expected.is_some() && calls[w].iter().any(|call| world_of.get(call).is_some_and(|next| takes(*next))))
+        };
+        let mut fits: Vec<(u32, u32, usize, usize, usize)> = Vec::new();
         for &(then_id, then_mask) in &covers {
             for &(else_id, else_mask) in &covers {
                 if then_mask | else_mask != all {
@@ -1304,9 +1482,19 @@ impl<'a> Searcher<'a> {
                     if truth & !then_mask != 0 || !truth & all & !else_mask != 0 {
                         continue;
                     }
-                    let cost = IF_COST + terms[cond_id].cost + terms[then_id].cost + terms[else_id].cost;
+                    let (cond, then, els) = (&terms[cond_id], &terms[then_id], &terms[else_id]);
+                    let full = IF_COST + cond.cost + then.cost + els.cost;
+                    // A body that calls itself needs a way out, so the `if`, a small
+                    // base case and its test come with the call at no charge. That
+                    // holds for a call that leads to further calls: one that always
+                    // lands in the base case is a roundabout way to write the base case.
+                    let cost = match (&then.calls, &els.calls) {
+                        (Some(calls), None) if cond.cost + els.cost <= BASE_CASE_COST && goes_on(calls, truth, true) => then.cost,
+                        (None, Some(calls)) if cond.cost + then.cost <= BASE_CASE_COST && goes_on(calls, truth, false) => els.cost,
+                        _ => full,
+                    };
                     if cost <= max_cost {
-                        fits.push((cost, cond_id, then_id, else_id));
+                        fits.push((cost, full, cond_id, then_id, else_id));
                     }
                 }
             }
@@ -1314,7 +1502,7 @@ impl<'a> Searcher<'a> {
         fits.sort();
         let mut out: Vec<(Expr, Vals)> = Vec::new();
         let mut cheapest: Option<u32> = None;
-        for (cost, cond_id, then_id, else_id) in fits {
+        for (cost, _, cond_id, then_id, else_id) in fits {
             // One step past the cheapest is still "about as simple".
             if out.len() >= 3 || cheapest.is_some_and(|c| cost > c + 1) {
                 break;
@@ -1363,8 +1551,8 @@ impl<'a> Searcher<'a> {
                 return Vec::new();
             }
             let worlds: Vec<World> = subset.iter().map(|w| self.worlds[*w].clone()).collect();
-            let setup = Setup::new(env, prog, self.f, &worlds, true);
-            let var = |name: &str, ty: &Type, vals: Vec<Option<Value>>| Term { expr: Rc::new(Expr::var(name)), ty: ty.clone(), cost: VAR_COST, vals: Rc::new(vals), closed: false, uses_var: false };
+            let setup = Setup::new(env, prog, self.f, &worlds, true, &self.setup.known);
+            let var = |name: &str, ty: &Type, vals: Vec<Option<Value>>| Term::plain(Rc::new(Expr::var(name)), ty.clone(), VAR_COST, Rc::new(vals), false, false);
             let mut vars: Vec<Term> = sig.params.iter().enumerate().map(|(i, (name, ty))| var(name, ty, worlds.iter().map(|w| Some(w.args[i].clone())).collect())).collect();
             let fields = env.ctor_fields(ctor, ty);
             let mut binders = Vec::new();
@@ -1384,7 +1572,7 @@ impl<'a> Searcher<'a> {
                 let args = binders.iter().map(|b| Pattern { kind: if used.contains(b) { PatKind::Bind(Rc::from(b.as_str())) } else { PatKind::Wild }, span: Span::NONE }).collect();
                 Arm { pat: Pattern { kind: PatKind::Ctor { name: ctor.name.clone(), args }, span: Span::NONE }, body: body.clone() }
             };
-            let mut branch = Enumerator::new(worlds.len(), false);
+            let mut branch = Enumerator::for_body(&worlds);
             branch.seed(&setup, vars);
             let all = (1u64 << worlds.len()) - 1;
             let mut it = Interp::new(prog);
@@ -1395,7 +1583,7 @@ impl<'a> Searcher<'a> {
             loop {
                 for id in pending {
                     let term = &branch.terms[id];
-                    if term.ty == setup.ret && answers.len() < 4 && self.cover_of(&mut it, &term.vals, &subset) == all {
+                    if term.ty == setup.ret && answers.len() < 4 && self.cover_of(&mut it, term, &subset) == all {
                         answers.push((arm(&term.expr), term.vals.clone()));
                         last_level = last_level.min(term.cost.max(branch.level) + 1);
                     }
@@ -1406,6 +1594,7 @@ impl<'a> Searcher<'a> {
                 let mut tools = Tools { setup: &setup, it: &mut it, budget: &mut self.budget };
                 pending = branch.grow(&mut tools, env);
             }
+            self.missed.append(&mut branch.missed);
             if answers.is_empty() {
                 return Vec::new();
             }
@@ -1435,7 +1624,14 @@ impl<'a> Searcher<'a> {
     fn stopped(&self) -> String {
         let what = if self.worlds.iter().any(|w| w.expected.is_some()) { "the examples" } else { "the contract" };
         let limit = if self.budget == 0 { "the search budget ran out" } else { "larger bodies are not searched" };
-        format!("no simple body fits {} ({} candidates tried; {})", what, self.evals(), limit)
+        // The shortest to read of the results a body that calls itself would have needed.
+        let mut missed: Vec<String> = self.missed.iter().map(|args| call_text(&self.f.name, args)).collect();
+        missed.sort_by_key(|call| (call.len(), call.clone()));
+        let missing = match missed.first() {
+            Some(call) => format!("; no example says what `{}` is, which a body that calls itself on the parts of its input would need", call),
+            None => String::new(),
+        };
+        format!("no simple body fits {} ({} candidates tried; {}){}", what, self.evals(), limit, missing)
     }
 
     /// The next candidate body, cheapest first.
@@ -1516,8 +1712,8 @@ impl<'a> Searcher<'a> {
                 // The input that tells the two apart, and the shortest such to read.
                 let size = |w: &usize| self.worlds[*w].args.iter().map(|a| a.literal().len()).sum::<usize>();
                 let differs = (0..self.worlds.len()).filter(|w| vals[*w] != accepted[*w] && vals[*w].is_some() && accepted[*w].is_some()).min_by_key(size);
-                if let Some((w, Some(first), Some(second))) = differs.map(|w| (w, accepted[w].clone(), vals[w].clone())) {
-                    return Some(Alternative { body: expr, witness: self.worlds[w].args.clone(), first, second });
+                if let Some(w) = differs {
+                    return Some(Alternative { body: expr, input: self.worlds[w].args.clone() });
                 }
             }
             if self.main.level >= last_level || self.budget <= floor {

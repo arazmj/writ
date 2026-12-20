@@ -2,7 +2,7 @@
 // Each body below was derived by the compiler and is re-verified on every build.
 writ_lock 1
 
-derived area by "search/1" spec "cf30449947b17388170f" ask "57c5da74136109cf5418"
+derived area by "search/2" spec "cf30449947b17388170f" ask "57c5da74136109cf5418"
 {
   match shape {
     Circle(radius) => radius * (radius * 3.14159)
@@ -11,7 +11,7 @@ derived area by "search/1" spec "cf30449947b17388170f" ask "57c5da74136109cf5418
   }
 }
 
-derived name by "search/1" spec "56925760dec1c9aef598" ask "8baa953e0d25624aad70"
+derived name by "search/2" spec "56925760dec1c9aef598" ask "8baa953e0d25624aad70"
 {
   match shape {
     Circle(_) => "circle"
@@ -20,7 +20,7 @@ derived name by "search/1" spec "56925760dec1c9aef598" ask "8baa953e0d25624aad70
   }
 }
 
-derived is_round by "search/1" spec "352ab70420d50806dd3c" ask "6ca6c45d4d4e22024ef1"
+derived is_round by "search/2" spec "352ab70420d50806dd3c" ask "6ca6c45d4d4e22024ef1"
 {
   match shape {
     Circle(_) => true
@@ -29,7 +29,7 @@ derived is_round by "search/1" spec "352ab70420d50806dd3c" ask "6ca6c45d4d4e2202
   }
 }
 
-derived mean by "search/1" spec "7d314782adfeaf59951e" ask "4fdf15d6eab0ab1d20fb"
+derived mean by "search/2" spec "7d314782adfeaf59951e" ask "4fdf15d6eab0ab1d20fb"
 {
   fsum(xs) / to_float(length(xs))
 }

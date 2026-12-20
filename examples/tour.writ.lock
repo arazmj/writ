@@ -2,32 +2,32 @@
 // Each body below was derived by the compiler and is re-verified on every build.
 writ_lock 1
 
-derived double by "search/1" spec "932fb1f172589c13e12d" ask "30a4520bb940935b7959"
+derived double by "search/2" spec "932fb1f172589c13e12d" ask "30a4520bb940935b7959"
 {
   x + x
 }
 
-derived clamp_percent by "search/1" spec "73299e1d7ef1d512cec9" ask "28fafe1ea122913f6372"
+derived clamp_percent by "search/2" spec "73299e1d7ef1d512cec9" ask "28fafe1ea122913f6372"
 {
   min(max(x, 0), 100)
 }
 
-derived count_over by "search/1" spec "6d8b65d885784bff83e9" ask "a166e046056c12ede4a9"
+derived count_over by "search/2" spec "6d8b65d885784bff83e9" ask "a166e046056c12ede4a9"
 {
   count(xs, x => x > limit)
 }
 
-derived greet by "search/1" spec "e51f1e8b99a99319777a" ask "c714f3af180f65896b4f"
+derived greet by "search/2" spec "e51f1e8b99a99319777a" ask "c714f3af180f65896b4f"
 {
   "Hello, " + name + "!"
 }
 
-derived shout by "search/1" spec "bafc191afe1d093e5c12" ask "087baeda703c7269694a"
+derived shout by "search/2" spec "bafc191afe1d093e5c12" ask "087baeda703c7269694a"
 {
   upper(join(words, " "))
 }
 
-derived magnitude by "search/1" spec "65ea71a1116c235e97ac" ask "feb881025e98147f18c2"
+derived magnitude by "search/2" spec "65ea71a1116c235e97ac" ask "feb881025e98147f18c2"
 {
   abs(n)
 }

@@ -54,18 +54,18 @@ three types, eight functions, two laws. Five of the functions have no body.
 
 ```console
 $ writ build examples/shop.writ
-  derived  line_total             search/1  item.price * item.qty
+  derived  line_total             search/2  item.price * item.qty
                                   so line_total(Item(name: "", price: 0, qty: 0)) is 0
                                   so line_total(Item(name: "pen,", price: -2, qty: 2)) is -4
-  derived  subtotal               search/1  sum(map(order.items, line_total))
+  derived  subtotal               search/2  sum(map(order.items, line_total))
                                   so subtotal(Order(items: [], coupon: Flat(0))) is 0
                                   so subtotal(Order(items: [Item(name: "", price: -3, qty: 3)], coupon: NoCoupon)) is -9
-  derived  discount               search/1  match coupon { Percent(off) => amount * off / 100, Flat(off) => off, NoCoupon => 0 }
+  derived  discount               search/2  match coupon { Percent(off) => amount * off / 100, Flat(off) => off, NoCoupon => 0 }
                                   so discount(NoCoupon, 0) is 0; discount(Flat(-2), 10) is -2
-  derived  total                  search/1  max(subtotal(order) - discount(order.coupon, subtotal(order)), 0)
+  derived  total                  search/2  max(subtotal(order) - discount(order.coupon, subtotal(order)), 0)
                                   so total(Order(items: [], coupon: Percent(0))) is 0
                                   so total(Order(items: [], coupon: Flat(-3))) is 3
-  derived  units                  search/1  sum(map(order.items, item => item.qty))
+  derived  units                  search/2  sum(map(order.items, item => item.qty))
                                   so units(Order(items: [], coupon: Flat(0))) is 0
                                   so units(Order(items: [Item(name: "B", price: -1, qty: -1)], coupon: Flat(-654))) is -1
   written  money
@@ -90,11 +90,11 @@ again, because a lock file is never trusted:
 
 ```console
 $ writ build examples/shop.writ
-  pinned   line_total             search/1
-  pinned   subtotal               search/1
-  pinned   discount               search/1
-  pinned   total                  search/1
-  pinned   units                  search/1
+  pinned   line_total             search/2
+  pinned   subtotal               search/2
+  pinned   discount               search/2
+  pinned   total                  search/2
+  pinned   units                  search/2
   written  money
   written  receipt
   written  main
@@ -195,13 +195,13 @@ $ writ diff --git main shop.writ --fail-on capability,weaker
 Two engines derive bodies. Both hand their result to the same type checker and
 the same verifier, and neither is trusted.
 
-| | `search/1` | `llm:<model>` |
+| | `search/2` | `llm:<model>` |
 | --- | --- | --- |
 | What it is | Enumerative program synthesis: tries bodies in order of cost, guided by the types, the examples and the words of the intent | A language model behind a command or an OpenAI-compatible endpoint |
 | When it runs | Always, first | Only with `--llm`, only for what search could not derive |
 | Cost | Milliseconds of CPU | One small request per function: about 2,500 tokens in, under 300 out |
 | Deterministic | Yes. Same source, same body, on any machine. `writ check --reproduce` checks it | No. So its answer is pinned, and it is asked once per spec |
-| Reach | One-liners and small case analyses: arithmetic, list pipelines, text assembly, records, `match` | Whatever the model can write: recursion, folds with state, parsing |
+| Reach | Small bodies: arithmetic, list pipelines, text assembly, records, `match`, and bodies that call themselves when the examples cover the smaller inputs | Whatever the model can write: longer bodies, folds with state, parsing |
 
 The model engine is optional in every sense. No program needs it to build,
 because the lock file carries its answers:
@@ -323,6 +323,7 @@ the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
 | [`examples/tour.writ`](examples/tour.writ) | The basics: six functions with no body, one law. |
 | [`examples/shop.writ`](examples/shop.writ), [`shop_v2.writ`](examples/shop_v2.writ) | The module used above, before and after a change. |
 | [`examples/shapes.writ`](examples/shapes.writ) | Enums, floats, and contracts that callers have to respect. |
+| [`examples/recursion.writ`](examples/recursion.writ) | Factorial, Fibonacci and two tree functions: bodies that call themselves, found by search. |
 | [`examples/text.writ`](examples/text.writ), [`gcd.writ`](examples/gcd.writ) | Bodies a model derived, pinned in their lock files. |
 | [`docs/DESIGN.md`](docs/DESIGN.md) | The reasoning, the pipeline, the two engines, and what you have to trust. |
 | [`docs/LANGUAGE.md`](docs/LANGUAGE.md) | The language reference. |

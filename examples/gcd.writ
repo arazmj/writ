@@ -1,5 +1,7 @@
-// A function the search engine cannot derive, because it needs recursion.
-// Its body came from a language model, once:
+// A function the search engine does not find. It can derive bodies that call
+// themselves (see recursion.writ), but only from examples that cover the
+// smaller inputs too, and these do not: gcd(12, 18) says nothing of
+// gcd(18, 12). So this body came from a language model, once:
 //
 //     writ build examples/gcd.writ --llm
 //

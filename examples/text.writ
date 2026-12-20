@@ -1,5 +1,5 @@
-// Text utilities the search engine cannot derive: their bodies need recursion
-// or more steps than it will try. A language model wrote these bodies, once.
+// Text utilities beyond the search engine: their bodies take more steps than
+// it will try. A language model wrote these bodies, once.
 // They are pinned in text.writ.lock, so building this file needs no model:
 //
 //     writ check examples/text.writ

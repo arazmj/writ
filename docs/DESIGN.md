@@ -141,6 +141,10 @@ or one comparison turned strict or lax. A neighbour that passes every check
 means the spec does not say where a line is drawn. That is the most common
 gap in a spec written from examples, and the cheapest to close.
 
+Either way, a second body counts only if it passes full verification and
+then, run side by side with the first on generated inputs, returns a
+different result for one of them. That input is the one the error shows.
+
 ### 3.7 A small, canonical language
 
 Writ has no mutation, no loops in pure code, no null, no exceptions, no
@@ -287,7 +291,7 @@ is unread code.
 
 ## 6. The search engine
 
-`search/1` is an enumerative program synthesizer. It needs no model, no
+`search/2` is an enumerative program synthesizer. It needs no model, no
 network and no training data, and it is the engine that makes the common case
 free and reproducible.
 
@@ -328,6 +332,32 @@ split on it: each case is solved as its own small problem with the
 constructor's fields in scope, and the solutions are assembled into a
 `match`. A case with no example is not guessed.
 
+**Recursion.** A body may call the function it belongs to. The engine cannot
+run such a call, because there is no body yet, so it reads the result off
+the examples: with `fact(3) == 6` among them, `fact(n - 1)` is 6 where `n` is
+4. Three rules keep this honest and useful.
+
+- The call must be on arguments that are *smaller* than the function's own,
+  by a fixed measure: the magnitude of a number, the length of a text or a
+  list, the number of parts of a value. A call that does not get smaller
+  would never end, so it has no value.
+- Where no example gives the result, the engine works with a stand-in: an
+  arbitrary value, always the same for the same arguments. It is never taken
+  for the truth, and a term that rests on one cannot account for an example.
+  It only keeps apart two bodies that use the result differently, so that
+  both survive to be compared by running them.
+- A body that calls itself needs a way out. An `if` with a small base case
+  and its test therefore comes with the call at no extra cost, provided the
+  call leads to further calls on some example. One that always lands in the
+  base case is a roundabout way of writing the base case, and gets no such
+  favour.
+
+The consequence for the author: the examples of a function that should call
+itself must build on one another. `fact(4)` is of use only next to `fact(3)`,
+and the size of a tree only next to the sizes of its two sides. When a part
+is missing, the error names it. `examples/recursion.writ` has factorial,
+Fibonacci, and the size and depth of a tree, all found this way.
+
 **Things it refuses to offer.** A body must use every parameter, and every
 record field that the intent names. Terms made only of constants are not
 built. These rules remove most bodies that fit the examples by accident.
@@ -348,13 +378,15 @@ evaluations (400,000 by default), never a duration. A slow machine takes
 longer and arrives at the same body. Nothing in the engine depends on the
 clock, on hash order, or on memory addresses.
 
-**How far it reaches.** One-liners and small case analyses: arithmetic and
-comparisons, list pipelines, text assembly, record construction and update,
-`match` over variants. The five derived functions of `examples/shop.writ`
-take 21,178 candidates and 0.07 seconds in total. Functions that need
-recursion, an accumulator, or more than about ten operations are out of its
-reach, by design: past that size, examples no longer pin a program down and
-enumeration no longer finds it.
+**How far it reaches.** Small bodies: arithmetic and comparisons, list
+pipelines, text assembly, record construction and update, `match` over
+variants, and recursion over numbers and over types that contain themselves.
+The five derived functions of `examples/shop.writ` take 21,178 candidates and
+0.07 seconds in total; the four of `examples/recursion.writ`, 293,313
+candidates and 0.7 seconds, most of it for the two calls of Fibonacci.
+Functions that need an accumulator, or more than about ten operations, are
+out of its reach, by design: past that size, examples no longer pin a
+program down and enumeration no longer finds it.
 
 ## 7. The model engine
 
@@ -523,9 +555,10 @@ rather than trusted, and the diff is defined on meaning.
 - **Stronger evidence.** Exhaustive checking over small domains, and an SMT
   back end for contracts over integers, would turn some sampled checks into
   proofs without changing the language.
-- **Search.** Recursion schemes and accumulators would extend its reach.
-  `--budget` and `--cases` change what the search sees, so a project should
-  fix them once. Ambiguity is detected among bodies the engine can see: one
+- **Search.** Accumulators would extend its reach. So would working out
+  what a body that calls itself returns on smaller inputs, instead of having
+  to be shown. `--budget` and `--cases` change what the search sees, so a
+  project should fix them once. Ambiguity is detected among bodies the engine can see: one
   cost level further, and one step away. A different body that is neither is
   not noticed.
 - **Models.** A pinned model answer is not reproducible from nothing. If its

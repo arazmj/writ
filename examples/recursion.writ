@@ -1,0 +1,58 @@
+// Bodies that call themselves, found by the search engine.
+//
+//     writ run examples/recursion.writ
+//
+// The engine never runs a body to learn what a call to itself returns: it
+// reads that off the examples. So the examples of such a function build on
+// one another. Each one's smaller inputs are examples too: factorial(4) needs
+// factorial(3), and the size of a tree needs the sizes of its two sides.
+
+fn factorial(n: Int) -> Int
+  requires n >= 0 && n <= 20
+  example factorial(0) == 1
+  example factorial(1) == 1
+  example factorial(2) == 2
+  example factorial(3) == 6
+  example factorial(4) == 24
+
+fn fib(n: Int) -> Int
+  requires n >= 0 && n <= 20
+  intent "The n-th Fibonacci number."
+  example fib(0) == 0
+  example fib(1) == 1
+  example fib(2) == 1
+  example fib(3) == 2
+  example fib(4) == 3
+  example fib(5) == 5
+  example fib(6) == 8
+
+type Tree = Leaf | Node(left: Tree, value: Int, right: Tree)
+
+fn size(t: Tree) -> Int
+  intent "How many nodes the tree has."
+  example size(Leaf) == 0
+  example size(Node(Leaf, 7, Leaf)) == 1
+  example size(Node(Node(Leaf, 7, Leaf), 4, Leaf)) == 2
+  example size(Node(Node(Leaf, 7, Leaf), 9, Node(Leaf, 7, Leaf))) == 3
+
+// Without the last example, adding the depths of the two sides fits as well
+// as taking the larger. The build stops and asks which is meant.
+fn depth(t: Tree) -> Int
+  intent "The number of levels: the larger depth of the two sides, plus one."
+  example depth(Leaf) == 0
+  example depth(Node(Leaf, 7, Leaf)) == 1
+  example depth(Node(Node(Leaf, 7, Leaf), 4, Leaf)) == 2
+  example depth(Node(Leaf, 9, Node(Leaf, 7, Leaf))) == 2
+  example depth(Node(Node(Leaf, 7, Leaf), 9, Node(Leaf, 7, Leaf))) == 2
+
+law a_tree_is_no_deeper_than_it_is_large(t: Tree) {
+  depth(t) <= size(t)
+}
+
+fn main() uses io {
+  let tree = Node(Node(Leaf, 1, Leaf), 2, Node(Leaf, 3, Node(Leaf, 4, Leaf)))
+  print(factorial(10))
+  print(fib(20))
+  print(size(tree))
+  print(depth(tree))
+}

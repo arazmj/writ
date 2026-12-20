@@ -15,7 +15,7 @@ pub const VERSION: u64 = 1;
 #[derive(Clone, Debug, PartialEq)]
 pub struct Entry {
     pub name: String,
-    /// What produced the body: `search/1`, `llm:<model>` or `kept`.
+    /// What produced the body: `search/2`, `llm:<model>` or `kept`.
     pub engine: String,
     pub spec: String,
     pub ask: String,
@@ -104,7 +104,7 @@ mod tests {
     fn round_trips() {
         let lock = Lock {
             entries: vec![
-                entry("line", "search/1", "item.price * item.qty"),
+                entry("line", "search/2", "item.price * item.qty"),
                 entry(
                     "receipt",
                     "llm:some-model",
@@ -113,7 +113,7 @@ mod tests {
             ],
         };
         let text = lock.render("shop.writ");
-        assert!(text.contains("derived line by \"search/1\" spec \"0123456789abcdef0123\" ask \"fedcba98765432100000\"\n{\n  item.price * item.qty\n}\n"), "{text}");
+        assert!(text.contains("derived line by \"search/2\" spec \"0123456789abcdef0123\" ask \"fedcba98765432100000\"\n{\n  item.price * item.qty\n}\n"), "{text}");
         let back = Lock::parse(&text).unwrap_or_else(|d| panic!("{}", d.render(&text, "lock")));
         assert_eq!(back.entries.len(), 2);
         for (a, b) in lock.entries.iter().zip(&back.entries) {
