@@ -1,5 +1,7 @@
 # Writ
 
+[![CI](https://github.com/arazmj/writ/actions/workflows/ci.yml/badge.svg)](https://github.com/arazmj/writ/actions/workflows/ci.yml)
+
 **The reviewable spec is the source. The compiler derives the rest.**
 
 Writ is a small programming language for a world where AI agents change code

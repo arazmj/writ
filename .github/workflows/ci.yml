@@ -1,0 +1,52 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Rust toolchain
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+
+      - name: Build
+        run: cargo build --release
+
+      - name: Test
+        run: cargo test
+
+      # A build is a function of the source and the lock, on every platform:
+      # the search engine must arrive at the bodies the lock files hold.
+      - name: Reproduce the example locks
+        run: |
+          for file in examples/*.writ; do
+            echo "== $file"
+            cargo run --release --quiet -- check "$file" --reproduce
+          done
+
+      # And a build from nothing must write the same lock files, byte for byte.
+      - name: Derive the example locks again
+        run: |
+          for file in examples/*.writ; do
+            cargo run --release --quiet -- build "$file" --fresh > /dev/null
+          done
+          git diff --exit-code -- examples

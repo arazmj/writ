@@ -266,6 +266,24 @@ fn run(mut command: Command, input: &str, timeout: Duration) -> Result<String, S
     Ok(stdout)
 }
 
+/// The platform's shell, about to run `line`: `sh` where there is one, `cmd` on Windows.
+fn shell(line: &str) -> Command {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // With /S, cmd drops the outer pair of quotes and takes the rest of the line as it is.
+        let mut command = Command::new("cmd");
+        command.args(["/D", "/S", "/C"]).raw_arg(format!("\"{}\"", line));
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(line);
+        command
+    }
+}
+
 /// A model reached through a command that reads a prompt on standard input
 /// and prints the reply, e.g. a vendor's command-line client.
 pub struct CommandOracle {
@@ -290,9 +308,7 @@ impl Oracle for CommandOracle {
             prompt.push_str(turn.text.trim_end());
             prompt.push('\n');
         }
-        let mut command = if cfg!(windows) { Command::new("cmd") } else { Command::new("sh") };
-        command.arg(if cfg!(windows) { "/C" } else { "-c" }).arg(&self.command);
-        let text = run(command, &prompt, self.timeout).map_err(|e| format!("the command `{}` {}", self.command, e))?;
+        let text = run(shell(&self.command), &prompt, self.timeout).map_err(|e| format!("the command `{}` {}", self.command, e))?;
         Ok(Reply { tokens_in: estimate_tokens(&prompt), tokens_out: estimate_tokens(&text), text, estimated: true })
     }
 }
@@ -435,22 +451,25 @@ mod tests {
 
     #[test]
     fn a_command_can_serve_as_the_model() {
-        if cfg!(windows) {
-            return;
-        }
-        let mut oracle = CommandOracle { command: "cat >/dev/null; printf '```writ\\nx * 2\\n```'".to_string(), label: "echo".to_string(), timeout: Duration::from_secs(10) };
-        let reply = oracle.complete("system", &[Turn { from_model: false, text: "task".to_string() }]).unwrap();
+        // The same three commands, in the words of each platform's shell.
+        let (answers, fails, sleeps) = if cfg!(windows) {
+            ("echo x * 2", "echo nope 1>&2 & exit /b 3", "ping -n 6 127.0.0.1 >NUL")
+        } else {
+            ("cat >/dev/null; printf '```writ\\nx * 2\\n```'", "echo nope >&2; exit 3", "sleep 5")
+        };
+        let oracle = |command: &str, millis: u64| CommandOracle { command: command.to_string(), label: "x".to_string(), timeout: Duration::from_millis(millis) };
+        let reply = oracle(answers, 10_000).complete("system", &[Turn { from_model: false, text: "task".to_string() }]).unwrap();
         assert_eq!(extract_body(&reply.text, "f"), "x * 2");
         assert!(reply.estimated && reply.tokens_in > 0);
-        let mut failing = CommandOracle { command: "echo nope >&2; exit 3".to_string(), label: "x".to_string(), timeout: Duration::from_secs(10) };
-        let err = failing.complete("s", &[]).err().unwrap();
+        let err = oracle(fails, 10_000).complete("s", &[]).err().unwrap();
         assert!(err.contains("failed") && err.contains("nope"), "{err}");
-        let mut slow = CommandOracle { command: "sleep 5".to_string(), label: "x".to_string(), timeout: Duration::from_millis(200) };
-        assert!(slow.complete("s", &[]).err().unwrap().contains("did not finish"));
+        assert!(oracle(sleeps, 200).complete("s", &[]).err().unwrap().contains("did not finish"));
         // The limit also holds when the command exits and leaves something holding its output.
-        let mut lingering = CommandOracle { command: "sleep 5 & echo done".to_string(), label: "x".to_string(), timeout: Duration::from_millis(300) };
-        let started = Instant::now();
-        assert!(lingering.complete("s", &[]).err().unwrap().contains("did not finish"));
-        assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        #[cfg(unix)]
+        {
+            let started = Instant::now();
+            assert!(oracle("sleep 5 & echo done", 300).complete("s", &[]).err().unwrap().contains("did not finish"));
+            assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+        }
     }
 }

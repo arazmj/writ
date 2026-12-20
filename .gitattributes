@@ -1,0 +1,2 @@
+# Sources and lock files are compared byte for byte: keep line endings the same everywhere.
+* text=auto eol=lf

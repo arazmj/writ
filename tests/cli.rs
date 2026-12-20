@@ -161,9 +161,6 @@ fn eval_show_and_prompt() {
 
 #[test]
 fn a_command_can_be_the_model_and_its_answer_is_pinned() {
-    if cfg!(windows) {
-        return;
-    }
     let dir = Scratch::new("llm");
     dir.write("f.writ", "fn fact(n: Int) -> Int\n  requires n >= 0 && n <= 15\n  intent \"n factorial\"\n  example fact(0) == 1\n  example fact(5) == 120\n");
     let without = writ_in(&dir.0, &["build", "f.writ", "--budget", "2000"], &[]);
@@ -172,12 +169,15 @@ fn a_command_can_be_the_model_and_its_answer_is_pinned() {
     assert!(!unconfigured.ok && unconfigured.stderr.contains("the model engine is not configured"), "{}", unconfigured.stderr);
 
     // The "model" is a shell command that ignores the prompt and prints a body.
-    let model = [("WRIT_LLM_CMD", "cat > prompt.txt; printf '```writ\\nif n == 0 { 1 } else { n * fact(n - 1) }\\n```\\n'"), ("WRIT_LLM_MODEL", "canned")];
+    let command = if cfg!(windows) { "echo if n == 0 { 1 } else { n * fact(n - 1) }" } else { "cat > prompt.txt; printf '```writ\\nif n == 0 { 1 } else { n * fact(n - 1) }\\n```\\n'" };
+    let model = [("WRIT_LLM_CMD", command), ("WRIT_LLM_MODEL", "canned")];
     let build = writ_in(&dir.0, &["build", "f.writ", "--llm", "--budget", "2000"], &model);
     assert!(build.ok, "{}{}", build.stdout, build.stderr);
     assert!(build.stdout.contains("  derived  fact  llm:canned  if n == 0 { 1 } else { n * fact(n - 1) }\n"), "{}", build.stdout);
     assert!(build.stdout.contains("model: 1 call, about "), "{}", build.stdout);
-    assert!(dir.read("prompt.txt").contains("Write the body of:\n\nfn fact(n: Int) -> Int\n  intent \"n factorial\"\n  requires n >= 0 && n <= 15\n"));
+    if !cfg!(windows) {
+        assert!(dir.read("prompt.txt").contains("Write the body of:\n\nfn fact(n: Int) -> Int\n  intent \"n factorial\"\n  requires n >= 0 && n <= 15\n"));
+    }
     assert!(dir.read("f.writ.lock").contains("derived fact by \"llm:canned\""));
 
     // Pinned: neither a model nor the search is needed again.
