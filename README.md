@@ -233,7 +233,8 @@ Nobody had to spot that in review.
 - **The search engine is a pure function of the source.** So are the
   generated test inputs, which are seeded by the function's name. `writ check
   --reproduce` builds a second time from nothing and fails unless the search
-  engine arrives at exactly the bodies the lock holds.
+  engine arrives at exactly the bodies the lock holds. CI does that for every
+  example on Linux, Windows and macOS.
 - **A body is derived again only when its spec changes.** The spec is hashed
   from the function's signature, intent and checks, the laws that mention it,
   the types involved, and the source of every function those checks can

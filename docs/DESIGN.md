@@ -121,6 +121,11 @@ The lock is to derivation what `Cargo.lock` is to dependency resolution: the
 expensive, possibly non-reproducible decision is made once, written down and
 committed, and every later build replays it.
 
+The project holds itself to this. On every push, CI builds and tests on
+Linux, Windows and macOS, reproduces the lock of every example on each, and
+then derives those locks again from nothing. A lock file that differs by one
+byte from the committed one fails the build.
+
 ### 3.6 An underdetermined spec is an error
 
 If two bodies of about the same size both pass every check and behave
@@ -515,9 +520,6 @@ rather than trusted, and the diff is defined on meaning.
   tail-call elimination. A value nested millions of levels deep can exhaust
   its stack. A back end that emits Rust or JavaScript from the checked
   program is straightforward, since bodies are small pure expressions.
-- **Platforms.** Developed and tested on macOS. The command form of the
-  model engine runs its command through `sh`, and has not been tried on
-  Windows.
 - **Stronger evidence.** Exhaustive checking over small domains, and an SMT
   back end for contracts over integers, would turn some sampled checks into
   proofs without changing the language.

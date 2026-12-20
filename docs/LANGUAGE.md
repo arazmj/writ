@@ -388,7 +388,7 @@ The model engine is configured through the environment:
 
 | Variable | Meaning |
 | --- | --- |
-| `WRIT_LLM_CMD` | A shell command that reads the prompt on standard input and writes the reply to standard output. |
+| `WRIT_LLM_CMD` | A shell command that reads the prompt on standard input and writes the reply to standard output. It is run by `sh -c`, or by `cmd /C` on Windows. |
 | `WRIT_LLM_URL` | An OpenAI-compatible chat completions endpoint. Used when `WRIT_LLM_CMD` is not set. |
 | `WRIT_LLM_MODEL` | The model's name. Sent to the endpoint, and recorded in the lock as `llm:<name>`. |
 | `WRIT_LLM_KEY` | Sent as a bearer token. Optional. |
