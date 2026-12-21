@@ -5,7 +5,7 @@
 //! produced on every machine and for every version of a function.
 
 use crate::ast::*;
-use crate::check::ModuleEnv;
+use crate::check::{CtorSig, ModuleEnv, MAX_TYPE_DEPTH};
 use crate::interp::Program;
 use crate::types::{Con, Type};
 use crate::value::Value;
@@ -236,12 +236,19 @@ impl<'a> Gen<'a> {
                 }
                 Value::Dict(Rc::new(map))
             }
-            Type::Named(name, _) => {
+            Type::Named(_, args) => {
                 let env = self.env;
                 let ctors = env.ctors_of(ty);
-                let smallest = env.depths.get(name).copied();
-                // Out of size: only the constructors that end the recursion.
-                let choices: Vec<_> = if size == 0 { ctors.iter().filter(|c| env.ctor_depth(c) == smallest).collect() } else { ctors.iter().collect() };
+                // Out of size, only the constructors that end the recursion soonest
+                // will do. And where the type has arguments, a constructor may be
+                // one that no value can be built with at all.
+                let choices: Vec<&CtorSig> = if size > 0 && args.is_empty() {
+                    ctors
+                } else {
+                    let depths: Vec<Option<u32>> = ctors.iter().map(|c| env.ctor_depth(c, ty)).collect();
+                    let smallest = depths.iter().flatten().min().copied();
+                    ctors.into_iter().zip(depths).filter(|(_, depth)| depth.is_some() && (size > 0 || *depth == smallest)).map(|(c, _)| c).collect()
+                };
                 if choices.is_empty() {
                     return None;
                 }
@@ -256,10 +263,10 @@ impl<'a> Gen<'a> {
 
 /// Every value of a type, when there are at most `limit` of them. Numbers,
 /// texts and collections have no end, and neither has a type that contains
-/// itself.
-fn every_value(env: &ModuleEnv, prog: &Program, ty: &Type, limit: usize, inside: &mut Vec<String>) -> Option<Vec<Value>> {
+/// itself. `inside` lists the declared types the values are part of.
+fn every_value(env: &ModuleEnv, prog: &Program, ty: &Type, limit: usize, inside: &mut Vec<Type>) -> Option<Vec<Value>> {
     // Every way to fill a list of fields, the first field varying slowest.
-    fn every_tuple(env: &ModuleEnv, prog: &Program, types: &[Type], limit: usize, inside: &mut Vec<String>) -> Option<Vec<Vec<Value>>> {
+    fn every_tuple(env: &ModuleEnv, prog: &Program, types: &[Type], limit: usize, inside: &mut Vec<Type>) -> Option<Vec<Vec<Value>>> {
         let mut tuples: Vec<Vec<Value>> = vec![Vec::new()];
         for ty in types {
             let values = every_value(env, prog, ty, limit, inside)?;
@@ -279,11 +286,13 @@ fn every_value(env: &ModuleEnv, prog: &Program, ty: &Type, limit: usize, inside:
             ok.chain(every_value(env, prog, &args[1], limit, inside)?.into_iter().map(Value::err)).collect()
         }
         Type::App(Con::Pair, args) => every_tuple(env, prog, args, limit, inside)?.into_iter().map(|mut pair| Value::pair(pair.remove(0), pair.remove(0))).collect(),
-        Type::Named(name, _) => {
-            if inside.contains(name) {
+        Type::Named(..) => {
+            // The same type with other arguments is another type, as `Box<Bool>`
+            // is inside `Box<Box<Bool>>`; one that grows as it holds itself has no end.
+            if inside.contains(ty) || ty.depth() > MAX_TYPE_DEPTH {
                 return None;
             }
-            inside.push(name.clone());
+            inside.push(ty.clone());
             let mut values = Vec::new();
             for ctor in env.ctors_of(ty) {
                 let types: Vec<Type> = env.ctor_fields(ctor, ty).into_iter().map(|(_, t)| t).collect();
@@ -415,6 +424,26 @@ type Chain = { next: Option<Chain>, value: Int }
         assert_eq!(all.iter().map(|c| c[0].literal()).collect::<Vec<_>>(), ["Both(a: false, b: Red)", "Both(a: false, b: Green)", "Both(a: true, b: Red)", "Both(a: true, b: Green)"]);
         // A type parameter stands for no type in particular: nothing can be generated for it.
         assert!(cases(tree(Type::Param("T".to_string()))).is_none());
+    }
+
+    #[test]
+    fn the_smallest_value_of_a_type_depends_on_its_arguments() {
+        // The shortest way to a `Nest<Root>` is not through `Value`, which needs a
+        // `Root`, but through `Again`, which gets by with an empty list.
+        let (_, env, prog) = setup("type Nest<T> = Value(value: T) | Again(inner: Nest<List<T>>)\ntype Root = { node: Nest<Root> }\ntype Box<T> = { value: T }");
+        assert_eq!(env.depths["Root"], 3);
+        let nest = |of: Type| Type::Named("Nest".to_string(), vec![of]);
+        assert_eq!((env.min_depth(&nest(Type::named("Root"))), env.min_depth(&nest(Type::Int))), (Some(2), Some(1)));
+        let pool = Pool::default();
+        let mut gen = Gen::new(&env, &prog, 7, &pool);
+        assert_eq!(gen.value(&Type::named("Root"), 0).unwrap().literal(), "Root(node: Again(Value([])))");
+        assert!((1..40).all(|size| gen.value(&Type::named("Root"), size).is_some()));
+        // The same type with other arguments is another type: one box in another is not a box in itself.
+        let boxed = |of: Type| Type::Named("Box".to_string(), vec![of]);
+        let all = every_case(&env, &prog, &[("x".to_string(), boxed(boxed(Type::Bool)))], &BTreeMap::new(), 100).unwrap();
+        assert_eq!(all.iter().map(|c| c[0].literal()).collect::<Vec<_>>(), ["Box(value: Box(value: false))", "Box(value: Box(value: true))"]);
+        // A type that grows as it holds itself has no end of values.
+        assert!(every_case(&env, &prog, &[("x".to_string(), nest(Type::Bool))], &BTreeMap::new(), 100).is_none());
     }
 
     #[test]

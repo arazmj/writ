@@ -205,16 +205,21 @@ for byte, when `trip.writ` is built and when `clock.writ` is.
 
 `fn first_or<T>(xs: List<T>, default: T) -> T` promises more than its
 examples do. Inside it nothing is known about a `T`, so a body can hand
-values of it on and compare them, and that is all. It cannot make one up,
-add to one or look inside one. For a reviewer this is a guarantee read off
-the signature. For the engines it is a smaller space: the search never
-builds a body that treats a `T` as a number, and one that a model writes
-fails the type checker before a single example runs.
+values of it on, compare them, and pass them to the built-ins that take any
+type. It cannot make one up, add to one or take a field of one. For a
+reviewer this is a guarantee read off the signature. For the engines it is
+a smaller space: the search never builds a body that treats a `T` as a
+number, and one that a model writes fails the type checker before a single
+example runs.
 
-Type parameters carry no constraints, which keeps the rule short. Generic
-code is tested with `Int` in the place of its parameters. That is a sample
-like any other, and a fair one: the code cannot tell an `Int` from a value
-of any other type except by comparing two of them.
+Type parameters carry no constraints, which keeps the rule short and leaves
+two gaps. Generic code is tested with `Int` in the place of its parameters,
+and a body can tell an `Int` from a value of another type after all,
+through built-ins such as `to_text` that take any type. One that reads the
+text of its argument as a number is right for `Int` and wrong for `Text`,
+and no check notices. And where `T` stands for a function type, `==` on a
+`T` compares functions by identity, which the checker refuses when it is
+written out between two functions.
 
 ## 4. How a build works
 
@@ -368,7 +373,8 @@ free and reproducible.
 cost: parameters first, then everything that can be made from them with one
 operation, and so on. Every term is typed, so only well-typed programs are
 ever constructed. A type parameter of the function is a type of its own
-here, with one operation: two values of it can be compared with `==`.
+here: its values can go to the built-ins that take any type, and two of
+them can be compared with `==`.
 
 **Worlds.** The engine evaluates each term on a fixed list of inputs: the
 arguments of every `example` that is a call of the function, alone or
@@ -620,10 +626,13 @@ rather than trusted, and the diff is defined on meaning.
   namespaces and no packages, so two libraries that both declare `total`
   cannot be used in one program. A file with a `main` cannot be imported
   from.
-- **Types.** A type parameter cannot be constrained, so there is no generic
-  `sort` or `max`: nothing says that a `T` has an order. Laws are stated for
-  one type. There are no invariants on types; today an invariant is a
-  predicate function used in `requires`.
+- **Types.** A type parameter cannot be constrained. A function cannot ask
+  for a `T` that is a number or that has a certain field, so there is no
+  generic `sum`. For the same reason nothing stops a type parameter from
+  standing for a function type in code that compares its values. Laws are
+  stated for one type, and generic code is tested at `Int` only. There are
+  no invariants on types; today an invariant is a predicate function used
+  in `requires`.
 - **Execution.** A tree-walking interpreter with a call depth limit and no
   tail-call elimination. A value nested millions of levels deep can exhaust
   its stack. A back end that emits Rust or JavaScript from the checked

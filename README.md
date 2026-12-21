@@ -289,11 +289,12 @@ fn in_order<T>(t: Tree<T>) -> List<T>
 ```
 
 The `<T>` is part of the spec, and a strong part. Inside `in_order` nothing
-is known about a `T`: a value of it can be handed on, stored and compared
-with `==`, and that is all. A body that adds to one, or makes one up, does
-not type-check, whoever wrote it. So a reviewer reads off the signature
-what the function cannot do, and the search engine has few bodies left to
-choose from. It derives
+is known about a `T`. A value of it can be handed on, stored, compared with
+`==` and given to the built-in functions that take any type. A body that
+adds to one, takes a field of one or makes one up does not type-check,
+whoever wrote it. So a reviewer reads off the signature what the function
+cannot do, and the search engine has few bodies left to choose from. It
+derives
 
 ```writ
 match t {
@@ -428,10 +429,12 @@ Writ 0.1 is a working prototype: a complete front end, a type and effect
 checker, an interpreter, two derivation engines, verification, lock files and
 the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
 
-- A type parameter cannot be constrained: there is no way to say that a `T`
-  has an order, so a generic `sort` cannot be written. There are no
-  invariants on types. The files of a program share one set of names: there
-  are no namespaces.
+- A type parameter cannot be constrained: a function cannot ask for a `T`
+  that is a number, or one that has a certain field. Generic code is tested
+  with `Int` in the place of its type parameters, which says nothing about a
+  body that treats another type differently, as it can by way of `to_text`.
+  There are no invariants on types. The files of a program share one set of
+  names: there are no namespaces.
 - It is interpreted. There is no native or JavaScript back end.
 - Verification is testing, except where a function or a law has at most
   10,000 possible inputs (enums, Bools, numbers that `requires` confines to

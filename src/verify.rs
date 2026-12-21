@@ -347,6 +347,12 @@ mod tests {
         assert!(checked.cases > 20 && checked.cases == checked.generated && !checked.all, "{checked:?}");
         let err = verify("fn last_or<T>(xs: List<T>, default: T) -> T ensures first(xs) == Some(result) || result == default { unwrap_or(last(xs), default) }", "last_or").unwrap_err();
         assert!(err.starts_with("`last_or` breaks `ensures first(xs) == Some(result) || result == default`\n    last_or(["), "{err}");
+        // Where a type with arguments has few values, they are all tried.
+        let boxes = "type Box<T> = { value: T }\nfn inner(x: Box<Box<Bool>>) -> Bool ensures result == x.value.value { x.value.value }";
+        let checked = verify(boxes, "inner").unwrap();
+        assert_eq!((checked.cases, checked.all), (2, true));
+        let err = verify(&boxes.replace("{ x.value.value }", "{ false }"), "inner").unwrap_err();
+        assert_eq!(err, "`inner` breaks `ensures result == x.value.value`\n    inner(Box(value: Box(value: true))) returned false");
         // A law is stated for a type, and a generic function is used in it at that type.
         let boxed = "type Box<T> = { value: T }\nfn unbox<T>(b: Box<T>) -> T { b.value }\nlaw boxed(x: Text, b: Box<Bool>) { unbox(Box(x)) == x && unbox(Box(b)) == b }";
         assert_eq!(verify(boxed, "boxed").unwrap().cases, 200);

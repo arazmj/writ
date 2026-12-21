@@ -120,8 +120,11 @@ from its arguments: `first_or(["a"], "z")` is a `Text`.
 
 Inside the declaration, a type parameter is a type about which nothing is
 known. A value of type `T` can be passed on, returned, put in a list, a
-record or an enum case, and compared with `==` and `!=`. It has no order,
-no arithmetic and no fields.
+record or an enum case, compared with `==` and `!=`, and given to the
+built-in functions that take a value of any type: `to_text(x)` renders it,
+`contains(xs, x)` looks for it, `sort(xs)` puts a list of them in order. It
+has no `<`, no arithmetic and no fields, and a function cannot ask for a
+`T` that has them.
 
 - A type parameter starts with an upper-case letter. It cannot have the
   name of a built-in type or of a type that the program declares.
@@ -131,7 +134,16 @@ no arithmetic and no fields.
 - Generic code is tested with `Int` in the place of its type parameters.
   The generated inputs of its contracts are made that way, `writ diff`
   compares two versions that way, and the samples shown for a new body are
-  of that type. An `example` can use any type.
+  of that type. An `example` can use any type. The checks say nothing
+  about a type that the code treats differently from `Int`, which it can do
+  through the built-ins: a body that reads `to_text(x)` as a number passes
+  with `Int` and fails with `Text`.
+- A type parameter can stand for a function type. `==` on two of its values
+  then compares functions by identity, as `contains` does on a list of
+  functions. Written out between two functions, `==` is an error.
+- A value cannot be compared with `==` if its type has a function among its
+  type arguments, whether or not the type has a field of that argument.
+- A declared type and its type arguments nest at most 16 levels deep.
 
 Values can be compared with `==` and `!=`, except functions and values that
 hold a function. `<`, `<=`, `>` and `>=` compare `Int`, `Float` and `Text`.

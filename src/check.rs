@@ -69,8 +69,12 @@ pub struct ModuleEnv {
     pub ctors: BTreeMap<String, CtorSig>,
     pub fns: BTreeMap<String, FnSig>,
     pub laws: BTreeMap<String, LawSig>,
-    /// Nesting depth of the smallest value of each declared type.
+    /// Nesting depth of the smallest value of each declared type that takes
+    /// no type arguments. With arguments, the depth depends on them.
     pub depths: BTreeMap<String, u32>,
+    /// The declared types whose values hold a function whatever their type
+    /// arguments are.
+    pub fn_holders: BTreeSet<String>,
     /// The file that declares each function, type and alias, as an index
     /// into the files of the program.
     pub home: BTreeMap<String, usize>,
@@ -197,12 +201,18 @@ impl ModuleEnv {
                 }
                 if takes.is_some() {
                     let args = args.iter().map(|a| self.resolve_type(a, params)).collect::<Result<Vec<_>, _>>()?;
-                    return Ok(match Con::from_name(name) {
+                    let ty = match Con::from_name(name) {
                         Some(con) => Type::App(con, args),
                         None => Type::Named(name.clone(), args),
-                    });
+                    };
+                    // What looks into the arguments of a declared type goes no deeper than this.
+                    if matches!(ty, Type::Named(..)) && ty.depth() > MAX_TYPE_DEPTH {
+                        return Err(Diag::new(*span, format!("this type nests more than {} levels deep", MAX_TYPE_DEPTH)));
+                    }
+                    return Ok(ty);
                 }
-                if !args.is_empty() {
+                let known = params.contains(name) || Type::primitive(name).is_some() || self.aliases.contains_key(name);
+                if known && !args.is_empty() {
                     return Err(Diag::new(*span, format!("`{}` does not take type arguments", name)));
                 }
                 if params.contains(name) {
@@ -269,23 +279,82 @@ impl ModuleEnv {
 
     /// Nesting depth of the smallest value of a type; `None` if it has no values.
     pub fn min_depth(&self, ty: &Type) -> Option<u32> {
-        min_depth(ty, &self.depths)
+        self.depth_within(ty, &mut Vec::new())
     }
 
-    /// Nesting depth of the smallest value the constructor can build.
-    pub fn ctor_depth(&self, ctor: &CtorSig) -> Option<u32> {
-        let depths = ctor.fields.iter().map(|(_, ft)| min_depth(ft, &self.depths)).collect::<Option<Vec<_>>>()?;
+    /// Nesting depth of the smallest value the constructor can build for the type `ty`.
+    pub fn ctor_depth(&self, ctor: &CtorSig, ty: &Type) -> Option<u32> {
+        self.ctor_depth_within(ctor, ty, &mut Vec::new())
+    }
+
+    fn ctor_depth_within(&self, ctor: &CtorSig, ty: &Type, inside: &mut Vec<Type>) -> Option<u32> {
+        let depths = self.ctor_fields(ctor, ty).iter().map(|(_, ft)| self.depth_within(ft, inside)).collect::<Option<Vec<_>>>()?;
         Some(1 + depths.into_iter().max().unwrap_or(0))
     }
 
-    /// True when values of the type can contain a function.
-    pub fn holds_fn(&self, ty: &Type) -> bool {
-        let fields_do = |t: &Type| self.ctors_of(t).iter().any(|c| self.ctor_fields(c, t).iter().any(|(_, ft)| ft.contains_fn()));
-        ty.contains_fn() || self.reachable(std::slice::from_ref(ty)).iter().any(fields_do)
+    /// `inside` lists the types with type arguments that the value being measured is part of.
+    fn depth_within(&self, ty: &Type, inside: &mut Vec<Type>) -> Option<u32> {
+        match ty {
+            // Worked out once, when the types are declared.
+            Type::Named(name, args) if args.is_empty() => self.depths.get(name).copied(),
+            // With type arguments the depth depends on them, and is worked out
+            // each time. The smallest value of a type holds no other value of
+            // that type, so a type that comes round again leads nowhere; and a
+            // type that grows as it holds itself is followed only so far.
+            Type::Named(..) if inside.contains(ty) || ty.depth() > MAX_TYPE_DEPTH => None,
+            Type::Named(..) => {
+                inside.push(ty.clone());
+                let best = self.ctors_of(ty).iter().filter_map(|c| self.ctor_depth_within(c, ty, inside)).min();
+                inside.pop();
+                best
+            }
+            Type::App(Con::Pair, args) => Some(1 + args.iter().map(|a| self.depth_within(a, inside)).collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(0)),
+            Type::App(Con::Result, args) => args.iter().filter_map(|a| self.depth_within(a, inside)).min().map(|d| d + 1),
+            // Lists, options and dictionaries can be empty, and a type parameter stands for a type that has values.
+            _ => Some(0),
+        }
     }
 
-    /// The declared types that values of `roots` can contain, the roots
-    /// included, each with the type arguments it has there.
+    /// True when values of the type can contain a function. A function among
+    /// the arguments of a declared type counts, whether or not the type has
+    /// a field for it.
+    pub fn holds_fn(&self, ty: &Type) -> bool {
+        ty.any(&|t| match t {
+            Type::Fn(..) => true,
+            Type::Named(name, _) => self.fn_holders.contains(name),
+            _ => false,
+        })
+    }
+
+    /// The names of the declared types that values of `roots` can contain,
+    /// the roots included.
+    pub fn reachable_types(&self, roots: &[Type]) -> BTreeSet<String> {
+        let mut seen = BTreeSet::new();
+        let mut todo: Vec<Type> = roots.to_vec();
+        while let Some(t) = todo.pop() {
+            match &t {
+                Type::Named(name, args) => {
+                    todo.extend(args.iter().cloned());
+                    if seen.insert(name.clone()) {
+                        for ctor in self.ctors_of(&t) {
+                            todo.extend(ctor.fields.iter().map(|(_, ft)| ft.clone()));
+                        }
+                    }
+                }
+                Type::App(_, args) => todo.extend(args.iter().cloned()),
+                Type::Fn(params, ret) => {
+                    todo.extend(params.iter().cloned());
+                    todo.push((**ret).clone());
+                }
+                _ => {}
+            }
+        }
+        seen
+    }
+
+    /// The same types, each with the type arguments it has there. A type that
+    /// holds itself with ever larger arguments has no end of these, so they
+    /// are followed only so far: this is for looking around, not for deciding.
     pub fn reachable(&self, roots: &[Type]) -> BTreeSet<Type> {
         let mut seen = BTreeSet::new();
         let mut todo: Vec<Type> = roots.to_vec();
@@ -293,8 +362,6 @@ impl ModuleEnv {
             match &t {
                 Type::Named(_, args) => {
                     todo.extend(args.iter().cloned());
-                    // A type that holds itself with ever larger arguments has no
-                    // end of these; no type anyone writes nests this deep.
                     if t.depth() <= MAX_TYPE_DEPTH && seen.insert(t.clone()) {
                         for ctor in self.ctors_of(&t) {
                             todo.extend(self.ctor_fields(ctor, &t).into_iter().map(|(_, ft)| ft));
@@ -311,20 +378,10 @@ impl ModuleEnv {
         }
         seen
     }
-
-    /// The same types, by name.
-    pub fn reachable_types(&self, roots: &[Type]) -> BTreeSet<String> {
-        let name = |t: Type| match t {
-            Type::Named(name, _) => Some(name),
-            _ => None,
-        };
-        self.reachable(roots).into_iter().filter_map(name).collect()
-    }
 }
 
-/// How deep the type arguments of a declared type may nest for the types it
-/// holds to be looked into.
-const MAX_TYPE_DEPTH: u32 = 8;
+/// How deep a declared type and its type arguments may nest.
+pub(crate) const MAX_TYPE_DEPTH: u32 = 16;
 
 /// The type parameters of a declaration, by name. A parameter cannot have
 /// the name of a type: `T` then means one thing wherever it is read.
@@ -468,10 +525,22 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
             TypeBody::Alias(_) => {}
         }
     }
+    // The types whose values hold a function: round and round until none is added.
+    loop {
+        let holds = |c: &&CtorSig| !env.fn_holders.contains(&c.type_name) && c.fields.iter().any(|(_, ft)| env.holds_fn(ft));
+        let found: Vec<String> = env.ctors.values().filter(holds).map(|c| c.type_name.clone()).collect();
+        if found.is_empty() {
+            break;
+        }
+        env.fn_holders.extend(found);
+    }
     if errors.is_empty() {
         compute_depths(&mut env);
         for t in module.types() {
-            if env.types.contains_key(&t.name) && !env.depths.contains_key(&t.name) {
+            // The type as it is written in its own declaration: its parameters stand for types that have values.
+            let Some(params) = env.type_params.get(&t.name) else { continue };
+            let own = Type::Named(t.name.clone(), params.iter().cloned().map(Type::Param).collect());
+            if env.min_depth(&own).is_none() {
                 errors.push(
                     Diag::new(t.name_span, format!("type `{}` has no values: every way to build one needs another `{}`", t.name, t.name))
                         .note("give it a case that does not contain itself, or wrap the self-reference in `Option` or `List`"),
@@ -598,25 +667,15 @@ fn declare(module: &Module, errors: &mut Vec<Diag>) -> ModuleEnv {
     env
 }
 
-/// Nesting depth of the smallest value of a type, given what is known so far.
-fn min_depth(t: &Type, known: &BTreeMap<String, u32>) -> Option<u32> {
-    match t {
-        Type::Named(name, _) => known.get(name).copied(),
-        Type::App(Con::Pair, args) => Some(1 + args.iter().map(|a| min_depth(a, known)).collect::<Option<Vec<_>>>()?.into_iter().max().unwrap_or(0)),
-        Type::App(Con::Result, args) => args.iter().filter_map(|a| min_depth(a, known)).min().map(|d| d + 1),
-        // Lists, options and dictionaries can be empty.
-        _ => Some(0),
-    }
-}
-
-/// Computes, for every declared type that has finite values, the nesting depth
-/// of its smallest value. Types left out have no values at all.
+/// Computes, for every declared type that takes no type arguments and has
+/// finite values, the nesting depth of its smallest value. Such a type that
+/// is left out has no values at all.
 fn compute_depths(env: &mut ModuleEnv) {
     loop {
         let mut changed = false;
-        for name in env.types.keys() {
+        for name in env.type_params.iter().filter(|(_, params)| params.is_empty()).map(|(name, _)| name) {
             let ty = Type::named(name);
-            let best = env.ctors_of(&ty).iter().filter_map(|c| env.ctor_depth(c)).min();
+            let best = env.ctors_of(&ty).iter().filter_map(|c| env.ctor_depth(c, &ty)).min();
             if let Some(d) = best {
                 if env.depths.get(name).is_none_or(|old| d < *old) {
                     env.depths.insert(name.clone(), d);
@@ -851,29 +910,32 @@ impl<'a> Cx<'a> {
             // Only a name that some type gives to a field can be a field here.
             let env = self.env;
             if env.ctors.values().any(|c| (c.is_record || c.name == "Pair") && c.fields.iter().any(|(f, _)| f == name)) {
-                // The receiver is typed as the argument it is if this turns out to be
-                // a call of a function: what `0.half()` means must not turn on whether
-                // some type of the program has a field called `half`.
-                let hint = self.first_param(name);
-                let first = (self.infer(recv, hint.as_ref()), recv.span);
-                let resolved = self.subst.resolve(&first.0);
+                // Whether `x` has that field shows in its type, so `x` is typed to
+                // see: on a copy, on its own, with nothing to go by but itself.
+                let (bound, errors, seen, pending, effects) = (self.subst.mark(), self.errors.len(), self.seen.len(), self.pending.len(), self.effects.clone());
+                let mut tried = (**recv).clone();
+                let rt = self.infer(&mut tried, None);
+                let resolved = self.subst.resolve(&rt);
                 if let Some((_, ft)) = env.fields_of(&resolved).into_iter().find(|(n, _)| n == name) {
                     // `x.f(a)` calls the value of the field `f`. Saying so in the tree
                     // leaves the evaluator nothing to decide: whatever is still a
                     // method call after checking is the call of a function.
+                    **recv = tried;
                     let ty = self.call_value(&ft, None, args, span);
                     if let ExprKind::Method { recv, name, args } = std::mem::replace(&mut e.kind, ExprKind::Unit) {
                         e.kind = ExprKind::Call { callee: Box::new(Expr::new(ExprKind::Field { recv, name }, span)), args };
                     }
                     return ty;
                 }
-                if let Some(ft) = self.local(name) {
-                    return self.call_value(&ft, Some(first), args, span);
-                }
-                let name = name.clone();
-                return self.call_named(&name, Some(first), args, span);
+                // It has no such field. Nothing of that look at `x` is kept: what
+                // follows must not turn on which field names the program declares.
+                self.subst.rollback(bound);
+                self.errors.truncate(errors);
+                self.seen.truncate(seen);
+                self.pending.truncate(pending);
+                self.effects = effects;
             }
-            // Otherwise `x.f(a)` is `f(x, a)`, and is checked as exactly that.
+            // `x.f(a)` is `f(x, a)`, and is checked as exactly that.
             args.insert(0, std::mem::replace(&mut **recv, Expr::synth(ExprKind::Unit)));
             let ty = match self.local(name) {
                 Some(ft) => self.call_value(&ft, None, args, span),
@@ -1103,22 +1165,6 @@ impl<'a> Cx<'a> {
             Some((_, best)) => d.note(format!("did you mean `{}`?", best)),
             None => d,
         }
-    }
-
-    /// What the function that `name` refers to takes first, where that is
-    /// known before its arguments are.
-    fn first_param(&mut self, name: &str) -> Option<Type> {
-        let params = match (self.local(name), self.env.fns.get(name), builtins::schemes(name)) {
-            (Some(ft), _, _) => match self.subst.head(&ft) {
-                Type::Fn(params, _) => params,
-                _ => return None,
-            },
-            (None, Some(sig), _) => self.signature(sig).0,
-            // An overloaded built-in is chosen by its first argument, which so has nothing to go by.
-            (None, None, [only]) => self.subst.instantiate(only).0,
-            _ => return None,
-        };
-        params.into_iter().next()
     }
 
     /// The types of a function's parameters and result as one use of it sees
@@ -1866,12 +1912,22 @@ type Money = Int
         fails("fn g(b: Box<Int>) -> Box<Text> { b with (value: \"x\") }", "expected `Int`, found `Text`");
         fails("fn g(e: Either<Int, Text>) -> Int { match e { Left(n) => n } }", "does not cover `Right(_)`");
         fails("fn g(a: Box<(Int) -> Int>, b: Box<(Int) -> Int>) -> Bool { a == b }", "functions cannot be compared");
+        // A function is looked for however deep the type goes, and one among the
+        // arguments of a type counts even where the type has no field for it.
+        let deep = format!("{}Int{}", "List<".repeat(12), ">".repeat(12));
+        fails(&format!("type Holder<T> = {{ f: (Int) -> Int }}\nfn g(h: Holder<{deep}>) -> Bool {{ h == h }}"), "values hold a function, and functions cannot be compared");
+        fails("type Phantom<T> = | Token\nfn g(a: Phantom<(Int) -> Int>, b: Phantom<(Int) -> Int>) -> Bool { a == b }", "functions cannot be compared");
+        // `x.f(a)` calls the field `f` where `x` has one. A function of that name
+        // has no say then, and no say in what type `x` is taken to be.
+        ok("type Slot<T> = { apply: (T) -> T }\nfn apply(s: Slot<Float>, x: Float) -> Float { s.apply(x) }\nfn one() -> Int { Slot(x => x).apply(1) }");
     }
 
     #[test]
     fn type_parameters_are_declared_with_care() {
         let types = "type Box<T> = { value: T }\ntype Either<L, R> = Left(l: L) | Right(r: R)\n";
+        let ok = |src: &str| ok(&format!("{types}{src}"));
         let fails = |src: &str, needle: &str| fails(&format!("{types}{src}"), needle);
+        fails("fn f(x: Bag<Int>) -> Int { 1 }", "unknown type `Bag`");
         fails("fn f(b: Box) -> Int { 1 }", "`Box` takes 1 type argument, as in `Box<Int>`");
         fails("fn f(e: Either<Int>) -> Int { 1 }", "`Either` takes 2 type arguments, as in `Either<Text, Int>`");
         fails("fn f(m: Money<Int>) -> Int { 1 }", "`Money` does not take type arguments");
@@ -1883,6 +1939,11 @@ type Money = Int
         fails("fn f<T, T>(x: T) -> T { x }", "type parameter `T` is declared twice");
         fails("type Pairs<T> = List<T>", "`Pairs` is a name for another type, and such a name takes no type parameters");
         fails("type Loop<T> = { next: Loop<T>, value: T }", "type `Loop` has no values");
+        // Whether a type has values can turn on the arguments it gives to another.
+        fails("type Root = { node: Box<Root> }", "type `Root` has no values");
+        ok("type Nest<T> = Value(value: T) | Again(inner: Nest<List<T>>)\ntype Root = { node: Nest<Root> }\nfn f(x: Root) -> Bool { x == x }");
+        fails(&format!("fn f(x: {}Int{}) -> Int {{ 1 }}", "Box<".repeat(17), ">".repeat(17)), "this type nests more than 16 levels deep");
+        ok(&format!("fn f(x: {}Int{}) -> Bool {{ x == x }}", "Box<".repeat(16), ">".repeat(16)));
         fails("fn main<T>() {}", "`main` takes no parameters");
         // A type may hold itself with other arguments than its own.
         ok("type Nest<T> = Stop | More(inner: Nest<List<T>>)\nfn levels<T>(n: Nest<T>) -> Int { match n { Stop => 0, More(inner) => 1 + levels(inner) } }\nfn same(n: Nest<Int>) -> Bool { n == n }");

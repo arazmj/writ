@@ -1241,6 +1241,12 @@ law total_of_one(item: Item) { item.price < 0 || item.qty < 0 || total([item]) =
         let b = program(&[("app.writ", app), ("box.writ", lib)], &mut opts()).unwrap_or_else(|e| panic!("{e}"));
         assert_eq!((body(&b, "twice").as_str(), body(&b, "unbox").as_str()), ("wrap(wrap(x))", "b.value"));
         assert_eq!(eval(&b, "back(\"round trip\")", 100_000).unwrap(), "\"round trip\"");
+        // A function of the root that has the name of a field changes nothing in the other file:
+        // `.apply(1)` there calls the field, at Int.
+        let slot = "type Slot<T> = { apply: (T) -> T }\nfn one() -> Text example one() == \"1\" { to_text(Slot(x => x).apply(1)) }\n";
+        let root = "import Slot, one from \"slot.writ\"\nfn apply(s: Slot<Float>, x: Float) -> Float { s.apply(x) }\nfn two() -> Text { one() + one() }\n";
+        let b = program(&[("app.writ", root), ("slot.writ", slot)], &mut opts()).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(eval(&b, "two()", 100_000).unwrap(), "\"11\"");
         // A type parameter cannot take the name of a type, in whichever file of the program the type is declared.
         let clash = "import wrap from \"box.writ\"\nfn pack<Box>(x: Box) -> Int { 1 }\nfn one() -> Int { wrap(1).value }\n";
         let err = program(&[("app.writ", clash), ("box.writ", lib)], &mut opts()).err().unwrap();
