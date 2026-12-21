@@ -458,8 +458,8 @@ clock, on hash order, or on memory addresses.
 pipelines, text assembly, record construction and update, `match` over
 variants, and recursion over numbers and over types that contain themselves.
 The five derived functions of `examples/shop.writ` take 21,178 candidates and
-0.07 seconds in total; the four of `examples/recursion.writ`, 293,313
-candidates and 0.7 seconds, most of it for the two calls of Fibonacci.
+0.07 seconds in total; the four of `examples/recursion.writ`, 293,303
+candidates and 0.6 seconds, most of it for the two calls of Fibonacci.
 Functions that need an accumulator, or more than about ten operations, are
 out of its reach, by design: past that size, examples no longer pin a
 program down and enumeration no longer finds it.
@@ -562,7 +562,7 @@ changes that deserve one.
 
 | You do have to trust | Notes |
 | --- | --- |
-| The parser, the type checker, the interpreter and the verifier | Under 7,500 lines with their tests. This is the trusted core. |
+| The loader, the parser, the type checker, the interpreter and the verifier | Under 8,000 lines with their tests. This is the trusted core. |
 | Your spec | A body is exactly as right as the checks force it to be. |
 | Sampling | Except where every input is tried, contracts and laws are checked on generated inputs, not proved. |
 
@@ -644,9 +644,11 @@ rather than trusted, and the diff is defined on meaning.
 - **Search.** Accumulators would extend its reach. So would working out
   what a body that calls itself returns on smaller inputs, instead of having
   to be shown. `--budget` and `--cases` change what the search sees, so a
-  project should fix them once. Ambiguity is detected among bodies the engine can see: one
-  cost level further, and one step away. A different body that is neither is
-  not noticed.
+  project should fix them once. A helper that has type parameters is used
+  only at types that occur in the signature of the function being derived.
+  Ambiguity is detected among bodies the engine can see: one cost level
+  further, and one step away. A different body that is neither is not
+  noticed.
 - **Models.** A pinned model answer is not reproducible from nothing. If its
   lock entry is deleted, a new request may return a different body, which
   will be verified like the first.

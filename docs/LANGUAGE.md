@@ -1,6 +1,6 @@
 # Writ: language reference
 
-Writ 0.1. For the reasoning behind the design see [DESIGN.md](DESIGN.md).
+Writ 0.2. For the reasoning behind the design see [DESIGN.md](DESIGN.md).
 
 ## 1. A program
 

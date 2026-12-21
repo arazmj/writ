@@ -341,6 +341,8 @@ fn mistakes_on_the_command_line_are_explained() {
     assert!(writ(&["build", "x.writ", "--cases", "many"]).stderr.contains("--cases needs a positive number"));
     assert!(writ(&["build", "x.writ", "--wat"]).stderr.contains("unknown option `--wat`"));
     assert!(writ(&["help"]).stdout.contains("writ diff --git <rev> <file>"));
+    assert!(writ(&["--help"]).stdout.contains("usage:"));
+    assert_eq!(writ(&["--version"]).stdout, format!("writ {}\n", env!("CARGO_PKG_VERSION")));
 }
 
 #[test]

@@ -90,6 +90,7 @@ fn parse_args(args: Vec<String>) -> Result<Args, String> {
                     out.fail_on.push(kind.to_string());
                 }
             }
+            "--help" | "--version" => out.positional.push(arg),
             flag if flag.starts_with("--") => return Err(format!("unknown option `{}`", flag)),
             _ => out.positional.push(arg),
         }
@@ -357,6 +358,10 @@ fn command(args: Args) -> Result<(), String> {
         }
         "help" | "--help" | "-h" => {
             print!("{}", USAGE);
+            Ok(())
+        }
+        "version" | "--version" => {
+            println!("writ {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
         other => Err(format!("unknown command `{}`\n\n{}", other, USAGE)),

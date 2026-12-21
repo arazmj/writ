@@ -377,7 +377,7 @@ Rust 1.97.
 ```console
 $ git clone https://github.com/arazmj/writ && cd writ
 $ cargo build --release      # the binary is target/release/writ
-$ cargo test                 # 114 unit tests, 9 end-to-end tests
+$ cargo test                 # 145 unit tests, 11 end-to-end tests
 $ cargo install --path .     # optional: put `writ` on your PATH
 ```
 
@@ -425,16 +425,12 @@ compiler's own error is sent back, for up to three attempts in total.
 
 ## Status
 
-Writ 0.1 is a working prototype: a complete front end, a type and effect
-checker, an interpreter, two derivation engines, verification, lock files and
-the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
+Writ 0.2 is a working prototype: a complete front end with imports and type
+parameters, a type and effect checker, an interpreter, two derivation
+engines, verification, lock files and the semantic diff, in about 14,000
+lines of Rust. Every push is built and tested on Linux, Windows and macOS.
+Its limits are real ones:
 
-- A type parameter cannot be constrained: a function cannot ask for a `T`
-  that is a number, or one that has a certain field. Generic code is tested
-  with `Int` in the place of its type parameters, which says nothing about a
-  body that treats another type differently, as it can by way of `to_text`.
-  There are no invariants on types. The files of a program share one set of
-  names: there are no namespaces.
 - It is interpreted. There is no native or JavaScript back end.
 - Verification is testing, except where a function or a law has at most
   10,000 possible inputs (enums, Bools, numbers that `requires` confines to
@@ -442,10 +438,18 @@ the semantic diff, in about 12,000 lines of Rust. Its limits are real ones:
   checked on 200 generated inputs, which finds most wrong bodies and cannot
   promise the absence of one.
 - The search engine only finds small bodies, and a weak spec gets a body that
-  fits the weak spec. The build stops when it finds a second body of similar
-  size, or one a single step away, that also passes and behaves differently,
-  and the `so …` samples show more. Beyond that, the examples you write are
-  the specification.
+  fits the weak spec. A body that calls itself is found only when the
+  examples also cover the smaller inputs it calls itself on. The build stops
+  when it finds a second body of similar size, or one a single step away,
+  that also passes and behaves differently, and the `so …` samples show
+  more. Beyond that, the examples you write are the specification.
+- The files of a program share one set of names. There are no namespaces
+  and no packages, and a file with a `main` cannot be imported from.
+- A type parameter cannot be constrained: a function cannot ask for a `T`
+  that is a number, or one that has a certain field. A law takes no type
+  parameters, and generic code is tested with `Int` in their place, which
+  says nothing about a body that treats another type differently, as it can
+  by way of `to_text`. There are no invariants on types.
 - A model's answer is pinned, not reproducible. Delete its lock entry and you
   may get a different (verified) body.
 
